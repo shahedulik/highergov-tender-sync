@@ -50,12 +50,13 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # ==============================================================================
-# 2. STATE MANAGEMENT (Text File for GitHub Actions)
+# 2. STATE MANAGEMENT (Text File for GitHub Actions Compatibility)
 # ==============================================================================
 class StateStore:
     """Manages state using a flat text file compatible with git commits."""
     def __init__(self, file_path: str):
-        self.file_path = file_path
+        # Force the use of .txt instead of .db for GitHub Actions
+        self.file_path = file_path.replace(".db", ".txt")
         self.seen = self._load()
 
     def _load(self) -> set:
@@ -75,6 +76,9 @@ class StateStore:
                 f.write(f"{item_id}\n")
         logger.info(f"State updated: {len(item_ids)} new IDs marked as seen.")
 
+    def close(self):
+        # No database connection to close, left for compatibility with the Orchestrator
+        pass
 # ==============================================================================
 # 3. DATA CLEANING UTILITIES
 # ==============================================================================

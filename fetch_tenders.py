@@ -1,12 +1,16 @@
 import os
+import time
 import requests
+from slack_sdk import WebClient
+from slack_sdk.errors import SlackApiError
 
 HIGHERGOV_API_KEY = os.getenv("HIGHERGOV_API_KEY")
 SLACK_BOT_TOKEN = os.getenv("SLACK_BOT_TOKEN")
 SLACK_CHANNEL_ID = os.getenv("SLACK_CHANNEL_ID")
 SENDER_NAME = "Shahedul Islam"
 
-# Target NAICS Codes
+MAX_TENDERS_PER_RUN = 10  # Strictly processes 10 new tenders per run
+
 NAICS_CODES = [
     "541310", "531311", "531312", "561210", "561790", 
     "541511", "541512", "541519", "423430", "518210", 
@@ -14,7 +18,7 @@ NAICS_CODES = [
     "561110", "561499", "611430", "611710", "813410", 
     "722310", "424410", "423990", "424990", "524298", 
     "523930"
-] 
+]
 
 SEEN_FILE = "seen_ids.txt"
 
@@ -26,11 +30,10 @@ def load_seen_ids():
 
 def save_seen_ids(seen_ids):
     with open(SEEN_FILE, "w") as f:
-        for item_id in seen_ids:
+        for item_id in sorted(seen_ids):
             f.write(f"{item_id}\n")
 
 def parse_contact(item):
-    """Extract contact name, email, and phone cleanly from nested dicts/lists."""
     contact_obj = item.get("primary_contact") or item.get("contact") or item.get("contacts")
     if isinstance(contact_obj, list) and len(contact_obj) > 0:
         contact_obj = contact_obj[0]
@@ -84,25 +87,37 @@ def get_highergov_link(item):
         return f"https://www.highergov.com/contract-opportunity/?search={sol_num}"
     return "https://www.highergov.com/contract-opportunity/"
 
+slack_client = WebClient(token=SLACK_BOT_TOKEN)
 seen_ids = load_seen_ids()
 new_seen_ids = set(seen_ids)
-headers = {"Authorization": f"Bearer {SLACK_BOT_TOKEN}"}
+collected_count = 0
 
 for code in NAICS_CODES:
+    if collected_count >= MAX_TENDERS_PER_RUN:
+        break
+
     url = "https://www.highergov.com/api-external/opportunity/"
     params = {"api_key": HIGHERGOV_API_KEY, "naics_code": code, "page_number": "1"}
     
     try:
-        response = requests.get(url, params=params)
+        response = requests.get(url, params=params, timeout=15)
         if response.status_code != 200:
             continue
         data = response.json()
-    except Exception:
+    except Exception as e:
+        print(f"Error fetching NAICS {code}: {e}")
         continue
 
-    for item in data.get("results", []):
+    results = data.get("results", [])
+    if not isinstance(results, list):
+        continue
+
+    for item in results:
+        if collected_count >= MAX_TENDERS_PER_RUN:
+            break
+
         opp_id = str(item.get("opportunity_id") or item.get("key") or item.get("solicitation_number") or item.get("title"))
-        if opp_id in seen_ids:
+        if not opp_id or opp_id in seen_ids:
             continue
 
         title = item.get("title", "N/A")
@@ -116,7 +131,6 @@ for code in NAICS_CODES:
         due_date = item.get("response_deadline") or item.get("due_date") or item.get("deadline_date") or "N/A"
         link = get_highergov_link(item)
 
-        # Main message matching required text layout
         main_text = (
             f"Topic: {title} — {agency} | "
             f"Summary: {summary} | "
@@ -126,37 +140,38 @@ for code in NAICS_CODES:
         )
 
         # 1. Post Main Channel Message
-        res = requests.post(
-            "https://slack.com/api/chat.postMessage",
-            headers=headers,
-            json={
-                "channel": SLACK_CHANNEL_ID,
-                "text": main_text,
-                "username": SENDER_NAME
-            }
-        ).json()
-
-        if not res.get("ok"):
+        try:
+            main_res = slack_client.chat_postMessage(
+                channel=SLACK_CHANNEL_ID,
+                text=main_text,
+                username=SENDER_NAME
+            )
+            parent_ts = main_res["ts"]
+            time.sleep(1)
+        except SlackApiError as e:
+            print(f"Failed to post main message for {opp_id}: {e}")
             continue
 
-        parent_ts = res.get("ts")
-
-        # 2. Upload Documents / Add File Download Links to Thread Reply 1
+        # 2. Upload Documents / Fallback Links to Thread Reply 1
         doc_path = item.get("document_path")
         docs_found = []
         
         if doc_path:
-            doc_res = requests.get(
-                "https://www.highergov.com/api-external/document/",
-                params={"api_key": HIGHERGOV_API_KEY, "document_path": doc_path}
-            )
-            if doc_res.status_code == 200:
-                docs_found = doc_res.json().get("results", [])
+            try:
+                doc_res = requests.get(
+                    "https://www.highergov.com/api-external/document/",
+                    params={"api_key": HIGHERGOV_API_KEY, "document_path": doc_path},
+                    timeout=15
+                )
+                if doc_res.status_code == 200:
+                    docs_found = doc_res.json().get("results", [])
+            except Exception as e:
+                print(f"Error fetching documents for {opp_id}: {e}")
 
-        # Direct document array if embedded inside item
         if not docs_found and isinstance(item.get("documents"), list):
             docs_found = item.get("documents")
 
+        uploaded_any_doc = False
         if docs_found:
             for doc in docs_found:
                 file_url = doc.get("download_url") or doc.get("url")
@@ -164,53 +179,55 @@ for code in NAICS_CODES:
                 
                 if file_url:
                     try:
-                        file_bytes = requests.get(file_url).content
-                        requests.post(
-                            "https://slack.com/api/files.upload_v2",
-                            headers=headers,
-                            data={
-                                "channels": SLACK_CHANNEL_ID,
-                                "thread_ts": parent_ts,
-                                "filename": file_name
-                            },
-                            files={"file": file_bytes}
+                        file_bytes = requests.get(file_url, timeout=30).content
+                        slack_client.files_upload_v2(
+                            channel=SLACK_CHANNEL_ID,
+                            thread_ts=parent_ts,
+                            filename=file_name,
+                            content=file_bytes
                         )
-                    except Exception:
-                        # Fallback to text link if direct upload fails
-                        requests.post(
-                            "https://slack.com/api/chat.postMessage",
-                            headers=headers,
-                            json={
-                                "channel": SLACK_CHANNEL_ID,
-                                "thread_ts": parent_ts,
-                                "text": f"📄 *Document:* <{file_url}|{file_name}>",
-                                "username": SENDER_NAME
-                            }
-                        )
-        else:
-            requests.post(
-                "https://slack.com/api/chat.postMessage",
-                headers=headers,
-                json={
-                    "channel": SLACK_CHANNEL_ID,
-                    "thread_ts": parent_ts,
-                    "text": "📄 *Documents:* No attached files published for this solicitation.",
-                    "username": SENDER_NAME
-                }
-            )
+                        uploaded_any_doc = True
+                        time.sleep(1)
+                    except Exception as e:
+                        print(f"File upload failed for {file_name}: {e}")
+                        try:
+                            slack_client.chat_postMessage(
+                                channel=SLACK_CHANNEL_ID,
+                                thread_ts=parent_ts,
+                                text=f"📄 *Document:* <{file_url}|{file_name}>",
+                                username=SENDER_NAME
+                            )
+                            uploaded_any_doc = True
+                            time.sleep(1)
+                        except SlackApiError:
+                            pass
 
-        # 3. Post HigherGov Tender Link in Thread Reply 2
-        requests.post(
-            "https://slack.com/api/chat.postMessage",
-            headers=headers,
-            json={
-                "channel": SLACK_CHANNEL_ID,
-                "thread_ts": parent_ts,
-                "text": f"HigherGov Tender Link: {link}",
-                "username": SENDER_NAME
-            }
-        )
+        if not uploaded_any_doc:
+            try:
+                slack_client.chat_postMessage(
+                    channel=SLACK_CHANNEL_ID,
+                    thread_ts=parent_ts,
+                    text="📄 *Documents:* No attached files published for this solicitation.",
+                    username=SENDER_NAME
+                )
+                time.sleep(1)
+            except SlackApiError:
+                pass
+
+        # 3. Post HigherGov Link to Thread Reply 2
+        try:
+            slack_client.chat_postMessage(
+                channel=SLACK_CHANNEL_ID,
+                thread_ts=parent_ts,
+                text=f"HigherGov Tender Link: {link}",
+                username=SENDER_NAME
+            )
+            time.sleep(1)
+        except SlackApiError as e:
+            print(f"Failed to post HigherGov link for {opp_id}: {e}")
 
         new_seen_ids.add(opp_id)
+        collected_count += 1
 
 save_seen_ids(new_seen_ids)
+print(f"Successfully processed {collected_count} tenders.")

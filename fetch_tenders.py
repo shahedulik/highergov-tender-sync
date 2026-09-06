@@ -1,6 +1,6 @@
 """
-HigherGov Tender to Slack Notifier (v2.0 - Production Hardened)
-Architecture: Modular, Resilient, Zero-Disk I/O, Idempotent, Memory-Safe
+HigherGov Tender to Slack Notifier (v2.1 - Production Hardened)
+Architecture: Modular, Resilient, GitHub-Actions Compatible State, Memory-Safe
 Author: Shahedul Islam
 """
 
@@ -9,7 +9,6 @@ import re
 import json
 import ast
 import logging
-import sqlite3
 import hashlib
 from datetime import datetime
 from typing import Optional, List, Dict, Any
@@ -24,21 +23,25 @@ from slack_sdk.errors import SlackApiError
 # 1. CONFIGURATION
 # ==============================================================================
 class Config:
-    """Centralized configuration management with environment variable fallbacks."""
     HIGHERGOV_API_KEY: str = os.getenv("HIGHERGOV_API_KEY", "")
     SLACK_BOT_TOKEN: str = os.getenv("SLACK_BOT_TOKEN", "")
     SLACK_CHANNEL_ID: str = os.getenv("SLACK_CHANNEL_ID", "")
-    SENDER_NAME: str = os.getenv("SENDER_NAME", "Shahedul Islam")
+    SENDER_NAME: str = "Shahedul Islam"
     
-    MAX_TENDERS_PER_RUN: int = int(os.getenv("MAX_TENDERS_PER_RUN", "10"))
-    NAICS_CODES: List[str] = [code.strip() for code in os.getenv("NAICS_CODES", "541310,531311,541511,541512,541519").split(",") if code.strip()]
+    MAX_TENDERS_PER_RUN: int = 10
+    NAICS_CODES: List[str] = [
+        "541310", "531311", "531312", "561210", "561790", 
+        "541511", "541512", "541519", "423430", "518210", 
+        "541430", "541810", "512191", "711510", "541611", 
+        "561110", "561499", "611430", "611710", "813410", 
+        "722310", "424410", "423990", "424990", "524298", 
+        "523930"
+    ]
     
-    STATE_DB_PATH: str = os.getenv("STATE_DB_PATH", "seen_ids.db")
-    DRY_RUN: bool = os.getenv("DRY_RUN", "false").lower() in ("true", "1", "yes")
+    STATE_FILE_PATH: str = "seen_ids.txt"  # Kept as .txt for GitHub Actions compatibility
     REQUEST_TIMEOUT: int = 15
-    MAX_FILE_SIZE_MB: int = 50  # Prevent memory exhaustion from massive files
+    MAX_FILE_SIZE_MB: int = 50
 
-# Configure structured, clean logging
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)-8s | %(message)s",
@@ -47,37 +50,35 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # ==============================================================================
-# 2. STATE MANAGEMENT (SQLite - Persistent & Safe)
+# 2. STATE MANAGEMENT (Text File for GitHub Actions)
 # ==============================================================================
 class StateStore:
-    """Thread-safe, persistent state management using SQLite."""
-    def __init__(self, db_path: str):
-        self.db_path = db_path
-        # timeout=10.0 prevents "database is locked" errors during rapid operations
-        self.conn = sqlite3.connect(self.db_path, timeout=10.0)
-        self.conn.execute("PRAGMA journal_mode=WAL;")
-        self.conn.execute("PRAGMA busy_timeout=5000;")
-        self.conn.execute("CREATE TABLE IF NOT EXISTS seen_ids (id TEXT PRIMARY KEY)")
+    """Manages state using a flat text file compatible with git commits."""
+    def __init__(self, file_path: str):
+        self.file_path = file_path
+        self.seen = self._load()
+
+    def _load(self) -> set:
+        if os.path.exists(self.file_path):
+            with open(self.file_path, "r") as f:
+                return set(line.strip() for line in f if line.strip())
+        return set()
 
     def is_seen(self, item_id: str) -> bool:
-        cursor = self.conn.execute("SELECT 1 FROM seen_ids WHERE id = ?", (item_id,))
-        return cursor.fetchone() is not None
+        return item_id in self.seen
 
     def mark_seen(self, item_ids: List[str]):
         if not item_ids: return
-        self.conn.executemany("INSERT OR IGNORE INTO seen_ids (id) VALUES (?)", [(iid,) for iid in item_ids])
-        self.conn.commit()
+        self.seen.update(item_ids)
+        with open(self.file_path, "w") as f:
+            for item_id in sorted(self.seen):
+                f.write(f"{item_id}\n")
         logger.info(f"State updated: {len(item_ids)} new IDs marked as seen.")
-
-    def close(self):
-        self.conn.close()
 
 # ==============================================================================
 # 3. DATA CLEANING UTILITIES
 # ==============================================================================
 class DataCleaner:
-    """Pure functions for sanitizing and formatting tender data."""
-    
     @staticmethod
     def slugify(text: str) -> str:
         text = re.sub(r'[^\w\s-]', '', str(text)).strip().lower()
@@ -111,18 +112,15 @@ class DataCleaner:
 
     @staticmethod
     def get_opp_id(item: Dict[str, Any]) -> Optional[str]:
-        """Safely extract a unique ID, falling back to a deterministic hash if API data is malformed."""
         for key in ["opportunity_id", "key", "solicitation_number", "highergov_id"]:
             val = item.get(key)
             if val and str(val).strip() not in ["", "None", "N/A"]:
                 return str(val).strip()
         
-        # Fallback: Deterministic hash of URL + Title to prevent duplicates on malformed API responses
         url = DataCleaner.build_highergov_url(item)
         title = str(item.get("title", "")).strip()
         if url != "https://www.highergov.com/contract-opportunity/":
-            unique_string = f"{url}|{title}"
-            return hashlib.md5(unique_string.encode('utf-8')).hexdigest()
+            return hashlib.md5(f"{url}|{title}".encode('utf-8')).hexdigest()
         return None
 
     @staticmethod
@@ -164,10 +162,15 @@ class DataCleaner:
 
         parts = []
         for prefix in ["primary_", ""]:
-            if item.get(f"{prefix}contact_name"): parts.append(str(item[f"{prefix}contact_name"]))
-            if item.get(f"{prefix}contact_email"): parts.append(f"({item[f'{prefix}contact_email']})")
-            if item.get(f"{prefix}contact_phone"): parts.append(f"[{item[f'{prefix}contact_phone']}]")
+            c_name = item.get(f"{prefix}contact_name")
+            c_email = item.get(f"{prefix}contact_email")
+            c_phone = item.get(f"{prefix}contact_phone")
+            
+            if c_name and str(c_name) not in ["None", "N/A", ""]: parts.append(str(c_name))
+            if c_email and str(c_email) not in ["None", "N/A", ""]: parts.append(f"({c_email})")
+            if c_phone and str(c_phone) not in ["None", "N/A", ""]: parts.append(f"[{c_phone}]")
             if parts: break
+            
         return " ".join(parts) if parts else "Not Provided"
 
     @staticmethod
@@ -178,7 +181,7 @@ class DataCleaner:
             dt = datetime.fromisoformat(str(raw_date).replace("Z", "+00:00"))
             return dt.strftime("%d-%b-%Y")
         except Exception:
-            return str(raw_date)[:10] # Safe fallback
+            return str(raw_date)[:10]
 
     @staticmethod
     def clean_summary(item: Dict[str, Any]) -> str:
@@ -192,7 +195,6 @@ class DataCleaner:
         if not val or str(val).strip() in ["", "None", "N/A"]:
             return "Not Disclosed"
         try:
-            # Robustly handle strings like "$1,234,567.89"
             clean_val = str(val).replace("$", "").replace(",", "").strip()
             return f"${float(clean_val):,.2f}"
         except (ValueError, TypeError):
@@ -202,7 +204,6 @@ class DataCleaner:
 # 4. UNIFIED RESILIENT HTTP CLIENT
 # ==============================================================================
 class ResilientHttpClient:
-    """Single session for all HTTP calls with exponential backoff and memory safeguards."""
     def __init__(self, timeout: int = 15, max_file_size_mb: int = 50):
         self.timeout = timeout
         self.max_file_size_mb = max_file_size_mb
@@ -225,10 +226,12 @@ class ResilientHttpClient:
             logger.error(f"HTTP GET failed for {url}: {e}")
             return {}
 
-    def get_bytes_safe(self, url: str) -> Optional[bytes]:
-        """Downloads file safely, checking Content-Length header first to prevent memory exhaustion."""
+    def get_bytes_safe(self, url: str, api_key: str = None) -> Optional[bytes]:
         try:
-            with self.session.get(url, stream=True, timeout=self.timeout) as response:
+            # Inject API key for HigherGov domains if required to download the file
+            params = {"api_key": api_key} if api_key and "highergov.com" in url else None
+            
+            with self.session.get(url, params=params, stream=True, timeout=30) as response:
                 response.raise_for_status()
                 content_length = response.headers.get('content-length')
                 if content_length and int(content_length) > self.max_file_size_mb * 1024 * 1024:
@@ -254,19 +257,19 @@ class HigherGovClient:
         return data.get("results", []) if isinstance(data.get("results"), list) else []
 
     def fetch_documents(self, item: Dict[str, Any]) -> List[Dict[str, Any]]:
-        # 1. Direct document_path
+        # 1. Opportunity ID lookup
+        opp_id = item.get("opportunity_id") or item.get("key") or item.get("solicitation_number")
+        if opp_id:
+            res = self.http_client.get_json("https://www.highergov.com/api-external/document/", params={"api_key": self.api_key, "opportunity_id": opp_id})
+            docs = res.get("results") or res.get("documents") or []
+            if docs: return docs
+
+        # 2. Direct document_path
         doc_path = item.get("document_path")
         if doc_path:
             url = doc_path if doc_path.startswith("http") else f"https://www.highergov.com{doc_path}" if doc_path.startswith("/") else "https://www.highergov.com/api-external/document/"
             params = {"api_key": self.api_key, "document_path": doc_path} if not doc_path.startswith("http") and not doc_path.startswith("/") else {"api_key": self.api_key}
             res = self.http_client.get_json(url, params)
-            docs = res.get("results") or res.get("documents") or []
-            if docs: return docs
-
-        # 2. Opportunity ID lookup
-        opp_id = item.get("opportunity_id") or item.get("key") or item.get("solicitation_number")
-        if opp_id:
-            res = self.http_client.get_json("https://www.highergov.com/api-external/document/", params={"api_key": self.api_key, "opportunity_id": opp_id})
             docs = res.get("results") or res.get("documents") or []
             if docs: return docs
 
@@ -277,11 +280,12 @@ class HigherGovClient:
         return []
 
 class SlackService:
-    def __init__(self, token: str, channel_id: str, sender_name: str, http_client: ResilientHttpClient):
+    def __init__(self, token: str, channel_id: str, sender_name: str, http_client: ResilientHttpClient, api_key: str):
         self.client = WebClient(token=token)
         self.channel_id = channel_id
         self.sender_name = sender_name
         self.http_client = http_client
+        self.api_key = api_key
 
     def post_tender(self, item: Dict[str, Any], highergov_link: str, hg_client: HigherGovClient) -> bool:
         title = item.get("title", "Not Provided")
@@ -295,16 +299,15 @@ class SlackService:
         notice_type = str(item.get("type") or item.get("notice_type") or "RFP").upper()
 
         main_text = (
-            f"📌 *Topic:* {agency} — {title}\n"
-            f"📝 *Summary:* {summary}\n"
-            f"📍 *Location:* {location} | 📞 *Contact:* {contact}\n"
-            f"📅 *Due Date:* {due_date} | 🆔 *Solicitation ID:* {solicitation_id}\n"
-            f"💰 *Est. Value:* {est_value} | 🏷️ *Type:* {notice_type}"
+            f"Topic : {agency} — {title} | "
+            f"Summary : {summary} | "
+            f"Location : {location} | "
+            f"Contact: {contact} | "
+            f"Due Date : {due_date} | "
+            f"Solicitation ID : {solicitation_id} | "
+            f"Est. Value : {est_value} | "
+            f"Type : {notice_type}"
         )
-
-        if Config.DRY_RUN:
-            logger.info(f"[DRY RUN] Would post to Slack:\n{main_text}")
-            return True
 
         try:
             main_res = self.client.chat_postMessage(channel=self.channel_id, text=main_text, username=self.sender_name)
@@ -313,6 +316,7 @@ class SlackService:
             logger.error(f"Failed to post main message: {e}")
             return False
 
+        # Extract and upload documents securely
         docs_found = hg_client.fetch_documents(item)
         uploaded_any = False
 
@@ -321,21 +325,22 @@ class SlackService:
             file_name = doc.get("file_name") or doc.get("title") or doc.get("name") or "Tender_Document.pdf"
             
             if file_url:
-                file_bytes = self.http_client.get_bytes_safe(file_url)
+                # Pass API key securely to bypass download access walls
+                file_bytes = self.http_client.get_bytes_safe(file_url, api_key=self.api_key)
                 if file_bytes:
                     try:
                         self.client.files_upload_v2(
                             channel=self.channel_id,
                             thread_ts=parent_ts,
                             filename=file_name,
-                            content=file_bytes,  # Zero-disk, memory-safe byte upload
+                            content=file_bytes,
                             title=file_name
                         )
                         uploaded_any = True
                     except SlackApiError as e:
                         logger.warning(f"Slack upload failed for {file_name}: {e}. Falling back to link.")
         
-        # Fallback if upload failed or file was too large
+        # Fallback to links if file is too large or upload fails
         if not uploaded_any and docs_found:
             for doc in docs_found:
                 file_url = doc.get("download_url") or doc.get("url") or doc.get("file_url")
@@ -350,7 +355,7 @@ class SlackService:
         if not uploaded_any:
             self.client.chat_postMessage(channel=self.channel_id, thread_ts=parent_ts, text="📄 *Documents:* No attached files published for this solicitation.", username=self.sender_name)
 
-        self.client.chat_postMessage(channel=self.channel_id, thread_ts=parent_ts, text=f"🔗 *HigherGov Link:* {highergov_link}", username=self.sender_name)
+        self.client.chat_postMessage(channel=self.channel_id, thread_ts=parent_ts, text=f"HigherGov Tender Link: {highergov_link}", username=self.sender_name)
         return True
 
 # ==============================================================================
@@ -362,14 +367,10 @@ def main():
         logger.error("Missing required environment variables: HIGHERGOV_API_KEY, SLACK_BOT_TOKEN")
         return
 
-    if config.DRY_RUN:
-        logger.warning("⚠️ RUNNING IN DRY RUN MODE. No messages will be sent to Slack.")
-
-    # Initialize shared resources
     http_client = ResilientHttpClient(timeout=config.REQUEST_TIMEOUT, max_file_size_mb=config.MAX_FILE_SIZE_MB)
-    state_store = StateStore(config.STATE_DB_PATH)
+    state_store = StateStore(config.STATE_FILE_PATH)
     hg_client = HigherGovClient(http_client, config.HIGHERGOV_API_KEY)
-    slack_service = SlackService(config.SLACK_BOT_TOKEN, config.SLACK_CHANNEL_ID, config.SENDER_NAME, http_client)
+    slack_service = SlackService(config.SLACK_BOT_TOKEN, config.SLACK_CHANNEL_ID, config.SENDER_NAME, http_client, config.HIGHERGOV_API_KEY)
 
     collected_count = 0
     new_seen_ids = []
@@ -386,7 +387,6 @@ def main():
                 if collected_count >= config.MAX_TENDERS_PER_RUN:
                     break
                 
-                # Strict type checking to prevent crashes on malformed API responses
                 if not isinstance(item, dict):
                     continue
 
@@ -404,8 +404,6 @@ def main():
         logger.info(f"✅ Run complete. Successfully processed {collected_count} tenders.")
     
     finally:
-        # Ensure graceful cleanup of resources
-        state_store.close()
         http_client.session.close()
 
 if __name__ == "__main__":

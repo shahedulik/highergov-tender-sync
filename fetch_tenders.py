@@ -26,12 +26,10 @@ class Config:
     
     MAX_TENDERS_PER_RUN: int = 10
     NAICS_CODES: List[str] = [
-        "541310", "531311", "531312", "561210", "561790", 
         "541511", "541512", "541519", "423430", "518210", 
         "541430", "541810", "512191", "711510", "541611", 
         "561110", "561499", "611430", "611710", "813410", 
-        "722310", "424410", "423990", "424990", "524298", 
-        "523930"
+        "722310", "424410", "423990", "424990", "523930"
     ]
     
     STATE_FILE_PATH: str = "seen_ids.txt"
@@ -342,7 +340,7 @@ class SlackService:
             logger.error(f"Failed to post main message: {e}")
             return False
 
-        # 2. Upload documents into Thread 1
+        # Upload documents into Thread 1
         docs_found = hg_client.fetch_documents(item)
         uploaded_any = False
 
@@ -381,7 +379,7 @@ class SlackService:
                 time.sleep(1)
             except SlackApiError: pass
 
-        # 3. Post HigherGov Link into Thread 2
+        # Post HigherGov Link into Thread 2
         try:
             self.client.chat_postMessage(channel=self.channel_id, thread_ts=parent_ts, text=f"HigherGov Tender Link: {highergov_link}", username=self.sender_name)
             time.sleep(1)
@@ -407,7 +405,7 @@ def main():
     collected_count = 0
     new_seen_ids = []
 
-    logger.info(f"Starting tender fetch. Target: {config.MAX_TENDERS_PER_RUN} Active tenders.")
+    logger.info(f"Starting tender fetch. Target: {config.MAX_TENDERS_PER_RUN} Active tenders across 20 NAICS codes.")
 
     try:
         for naics_code in config.NAICS_CODES:

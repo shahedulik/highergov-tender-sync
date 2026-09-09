@@ -1,19 +1,13 @@
-"""
-HigherGov Tender to Slack Notifier (v6.0 - Ultimate Dynamic Quality Build)
-Architecture: Auto-Paginated, Dynamic Block-Kit UI, Deep Payload Search, 
-              Zero-Disk I/O, SQLite State, Raw Dict Parsing.
-Author: Shahedul Islam
-"""
-
 import os
 import re
+import time
 import json
 import ast
 import logging
-import sqlite3
 import hashlib
+import tempfile
 from datetime import datetime
-from typing import Optional, List, Dict, Any, Generator
+from typing import Optional, List, Dict, Any
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -28,19 +22,21 @@ class Config:
     HIGHERGOV_API_KEY: str = os.getenv("HIGHERGOV_API_KEY", "")
     SLACK_BOT_TOKEN: str = os.getenv("SLACK_BOT_TOKEN", "")
     SLACK_CHANNEL_ID: str = os.getenv("SLACK_CHANNEL_ID", "")
-    SENDER_NAME: str = os.getenv("SENDER_NAME", "Shahedul Islam")
+    SENDER_NAME: str = "Shahedul Islam"
     
-    MAX_TENDERS_PER_RUN: int = int(os.getenv("MAX_TENDERS_PER_RUN", "10"))
-    NAICS_CODES: List[str] = [code.strip() for code in os.getenv("NAICS_CODES", "541310,531311,541511,541512,541519").split(",") if code.strip()]
+    MAX_TENDERS_PER_RUN: int = 10
+    NAICS_CODES: List[str] = [
+        "541310", "531311", "531312", "561210", "561790", 
+        "541511", "541512", "541519", "423430", "518210", 
+        "541430", "541810", "512191", "711510", "541611", 
+        "561110", "561499", "611430", "611710", "813410", 
+        "722310", "424410", "423990", "424990", "524298", 
+        "523930"
+    ]
     
-    STATE_DB_PATH: str = os.getenv("STATE_DB_PATH", "seen_ids.db")
-    DRY_RUN: bool = os.getenv("DRY_RUN", "false").lower() in ("true", "1", "yes")
+    STATE_FILE_PATH: str = "seen_ids.txt"
     REQUEST_TIMEOUT: int = 15
-    MAX_FILE_SIZE_MB: int = 50  
-    
-    DEFAULT_API_FILTERS: Dict[str, str] = {
-        "is_active": "true"  # Mirrors the "Active Opportunity" UI filter
-    }
+    MAX_FILE_SIZE_MB: int = 50
 
 logging.basicConfig(
     level=logging.INFO,
@@ -50,53 +46,41 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # ==============================================================================
-# 2. STATE MANAGEMENT (SQLite - Persistent & Safe)
+# 2. STATE MANAGEMENT
 # ==============================================================================
 class StateStore:
-    def __init__(self, db_path: str):
-        self.db_path = db_path
-        self.conn = sqlite3.connect(self.db_path, timeout=10.0)
-        self.conn.execute("PRAGMA journal_mode=WAL;")
-        self.conn.execute("PRAGMA busy_timeout=5000;")
-        self.conn.execute("CREATE TABLE IF NOT EXISTS seen_ids (id TEXT PRIMARY KEY)")
+    def __init__(self, file_path: str):
+        self.file_path = file_path
+        self.seen = self._load()
+
+    def _load(self) -> set:
+        if os.path.exists(self.file_path):
+            with open(self.file_path, "r") as f:
+                return set(line.strip() for line in f if line.strip())
+        return set()
 
     def is_seen(self, item_id: str) -> bool:
-        cursor = self.conn.execute("SELECT 1 FROM seen_ids WHERE id = ?", (item_id,))
-        return cursor.fetchone() is not None
+        return item_id in self.seen
 
     def mark_seen(self, item_ids: List[str]):
         if not item_ids: return
-        self.conn.executemany("INSERT OR IGNORE INTO seen_ids (id) VALUES (?)", [(iid,) for iid in item_ids])
-        self.conn.commit()
-        logger.info(f"State updated: {len(item_ids)} new IDs marked as seen.")
-
-    def close(self):
-        self.conn.close()
+        self.seen.update(item_ids)
+        with open(self.file_path, "w") as f:
+            for item_id in sorted(self.seen):
+                f.write(f"{item_id}\n")
 
 # ==============================================================================
-# 3. ADVANCED DATA CLEANING & ENRICHMENT
+# 3. DATA CLEANING & FORMATTING
 # ==============================================================================
 class DataCleaner:
-    INVALID_VALUES = {"none", "n/a", "null", "", "not provided", "not disclosed", "not specified", "unknown"}
+    INVALID_VALUES = {"none", "n/a", "null", "", "not provided", "not disclosed", "unknown"}
 
     @staticmethod
     def is_valid(value: Any) -> bool:
-        if value is None: return False
+        if value is None:
+            return False
         val_str = str(value).strip().lower()
         return val_str not in DataCleaner.INVALID_VALUES
-
-    @staticmethod
-    def deep_get(item: Dict[str, Any], keys: List[str]) -> Any:
-        """Searches root and one-level nested dicts for a value to find missing data."""
-        for key in keys:
-            if key in item and DataCleaner.is_valid(item[key]):
-                return item[key]
-        for k, v in item.items():
-            if isinstance(v, dict):
-                for key in keys:
-                    if key in v and DataCleaner.is_valid(v[key]):
-                        return v[key]
-        return None
 
     @staticmethod
     def slugify(text: str) -> str:
@@ -106,14 +90,14 @@ class DataCleaner:
     @staticmethod
     def build_highergov_url(item: Dict[str, Any]) -> str:
         for field in ["ui_url", "url", "link", "highergov_url", "path", "opportunity_path"]:
-            val = DataCleaner.deep_get(item, [field])
+            val = item.get(field)
             if DataCleaner.is_valid(val):
                 val = str(val).strip()
                 if val.startswith("http"): return val
                 if val.startswith("/"): return f"https://www.highergov.com{val}"
                 return f"https://www.highergov.com/{val}"
 
-        key = DataCleaner.deep_get(item, ["key", "opportunity_key", "highergov_id", "opportunity_id", "solicitation_number", "id"])
+        key = item.get("key") or item.get("opportunity_key") or item.get("highergov_id") or item.get("opportunity_id") or item.get("solicitation_number") or item.get("id")
         title = item.get("title") or ""
 
         if DataCleaner.is_valid(key):
@@ -123,7 +107,7 @@ class DataCleaner:
                 if title_slug: return f"https://www.highergov.com/contract-opportunity/{title_slug}-{key_str}/"
             return f"https://www.highergov.com/contract-opportunity/{key_str}/"
 
-        sol_num = DataCleaner.deep_get(item, ["solicitation_number"])
+        sol_num = item.get("solicitation_number")
         if DataCleaner.is_valid(sol_num):
             return f"https://www.highergov.com/contract-opportunity/?search={sol_num}"
 
@@ -131,8 +115,10 @@ class DataCleaner:
 
     @staticmethod
     def get_opp_id(item: Dict[str, Any]) -> Optional[str]:
-        val = DataCleaner.deep_get(item, ["opportunity_id", "key", "solicitation_number", "highergov_id"])
-        if DataCleaner.is_valid(val): return str(val).strip()
+        for key in ["opportunity_id", "key", "solicitation_number", "highergov_id"]:
+            val = item.get(key)
+            if DataCleaner.is_valid(val):
+                return str(val).strip()
         
         url = DataCleaner.build_highergov_url(item)
         title = str(item.get("title", "")).strip()
@@ -141,15 +127,15 @@ class DataCleaner:
         return None
 
     @staticmethod
-    def clean_agency(item: Dict[str, Any]) -> Optional[str]:
-        agency = DataCleaner.deep_get(item, ["agency_name", "agency", "department", "posted_agency", "buyer_name", "organization_name"])
+    def clean_agency(item: Dict[str, Any]) -> str:
+        agency = item.get("agency_name") or item.get("agency") or item.get("department") or item.get("posted_agency")
         if isinstance(agency, dict):
             agency = agency.get("name") or agency.get("agency_name")
-        return str(agency).strip() if DataCleaner.is_valid(agency) else None
+        return str(agency).strip() if DataCleaner.is_valid(agency) else "Not Provided"
 
     @staticmethod
-    def clean_location(item: Dict[str, Any]) -> Optional[str]:
-        loc = DataCleaner.deep_get(item, ["place_of_performance", "pop_location", "location"])
+    def clean_location(item: Dict[str, Any]) -> str:
+        loc = item.get("place_of_performance") or item.get("pop_location") or item.get("location")
         if isinstance(loc, dict):
             parts = [loc.get("city"), loc.get("state"), loc.get("country")]
             valid_parts = [str(p).strip() for p in parts if DataCleaner.is_valid(p)]
@@ -157,59 +143,55 @@ class DataCleaner:
         elif DataCleaner.is_valid(loc):
             return str(loc).strip()
         
-        city = DataCleaner.deep_get(item, ["city", "pop_city"])
-        state = DataCleaner.deep_get(item, ["state", "pop_state"])
-        country = DataCleaner.deep_get(item, ["country", "pop_country"])
-        parts = [str(p).strip() for p in [city, state, country] if DataCleaner.is_valid(p)]
-        return ", ".join(parts) if parts else None
+        parts = [item.get("city") or item.get("pop_city"), item.get("state") or item.get("pop_state")]
+        valid_parts = [str(p).strip() for p in parts if DataCleaner.is_valid(p)]
+        return ", ".join(valid_parts) if valid_parts else "Not Provided"
 
     @staticmethod
-    def clean_contact(item: Dict[str, Any]) -> Optional[str]:
-        """Fixes raw dict output (e.g. {'contact_title': None}) into clean text like 'Purchasing (email)'"""
-        contact_obj = DataCleaner.deep_get(item, ["primary_contact", "contact", "contacts", "point_of_contact"])
+    def clean_contact(item: Dict[str, Any]) -> str:
+        contact_dict = None
+        contact_obj = item.get("primary_contact") or item.get("contact") or item.get("contacts") or item.get("point_of_contact")
         
         if isinstance(contact_obj, str) and contact_obj.strip().startswith("{"):
-            try: contact_obj = ast.literal_eval(contact_obj)
+            try: contact_dict = ast.literal_eval(contact_obj)
             except Exception:
-                try: contact_obj = json.loads(contact_obj)
-                except Exception: contact_obj = None
+                try: contact_dict = json.loads(contact_obj)
+                except Exception: contact_dict = None
+        elif isinstance(contact_obj, dict):
+            contact_dict = contact_obj
+        elif isinstance(contact_obj, list) and len(contact_obj) > 0 and isinstance(contact_obj[0], dict):
+            contact_dict = contact_obj[0]
 
-        if isinstance(contact_obj, list) and contact_obj: contact_obj = contact_obj[0]
-        
-        name, title, email, phone = None, None, None, None
-        
-        if isinstance(contact_obj, dict):
-            name = contact_obj.get("contact_name") or f"{contact_obj.get('contact_first_name', '')} {contact_obj.get('contact_last_name', '')}".strip()
-            title = contact_obj.get("contact_title")
-            email = contact_obj.get("contact_email")
-            phone = contact_obj.get("contact_phone")
-        else:
-            name = DataCleaner.deep_get(item, ["primary_contact_name", "contact_name"])
-            title = DataCleaner.deep_get(item, ["primary_contact_title", "contact_title"])
-            email = DataCleaner.deep_get(item, ["primary_contact_email", "contact_email"])
-            phone = DataCleaner.deep_get(item, ["primary_contact_phone", "contact_phone"])
-
-        identity_parts = []
-        if DataCleaner.is_valid(name): identity_parts.append(str(name).strip())
-        if DataCleaner.is_valid(title): identity_parts.append(str(title).strip())
-        
-        contact_parts = []
-        if DataCleaner.is_valid(email): contact_parts.append(str(email).strip())
-        if DataCleaner.is_valid(phone): contact_parts.append(str(phone).strip())
-        
-        identity_str = " - ".join(identity_parts) if identity_parts else ""
-        contact_str = ", ".join(contact_parts)
-        
-        if identity_str and contact_str: return f"{identity_str} ({contact_str})"
-        elif identity_str: return identity_str
-        elif contact_str: return contact_str
+        if contact_dict:
+            first = contact_dict.get("contact_first_name") or ""
+            last = contact_dict.get("contact_last_name") or ""
+            name = contact_dict.get("contact_name") or f"{first} {last}".strip()
+            title = contact_dict.get("contact_title") or ""
+            email = contact_dict.get("contact_email") or ""
+            phone = contact_dict.get("contact_phone") or ""
             
-        return None
+            parts = []
+            if DataCleaner.is_valid(name): parts.append(str(name).strip())
+            if DataCleaner.is_valid(title): parts.append(f"({str(title).strip()})")
+            if DataCleaner.is_valid(email): parts.append(str(email).strip())
+            if DataCleaner.is_valid(phone): parts.append(f"[{str(phone).strip()}]")
+            if parts: return " ".join(parts)
+
+        c_name = item.get("primary_contact_name") or item.get("contact_name")
+        c_email = item.get("primary_contact_email") or item.get("contact_email")
+        c_phone = item.get("primary_contact_phone") or item.get("contact_phone")
+        
+        parts = []
+        if DataCleaner.is_valid(c_name): parts.append(str(c_name).strip())
+        if DataCleaner.is_valid(c_email): parts.append(f"({str(c_email).strip()})")
+        if DataCleaner.is_valid(c_phone): parts.append(f"[{str(c_phone).strip()}]")
+        
+        return " ".join(parts) if parts else "Not Provided"
 
     @staticmethod
-    def clean_due_date(item: Dict[str, Any]) -> Optional[str]:
-        raw_date = DataCleaner.deep_get(item, ["response_deadline", "due_date", "deadline_date", "close_date"])
-        if not DataCleaner.is_valid(raw_date): return None
+    def clean_due_date(item: Dict[str, Any]) -> str:
+        raw_date = item.get("response_deadline") or item.get("due_date") or item.get("deadline_date") or item.get("close_date")
+        if not DataCleaner.is_valid(raw_date): return "Not Provided"
         try:
             dt = datetime.fromisoformat(str(raw_date).replace("Z", "+00:00"))
             return dt.strftime("%d-%b-%Y")
@@ -217,51 +199,29 @@ class DataCleaner:
             return str(raw_date)[:10]
 
     @staticmethod
-    def clean_summary(item: Dict[str, Any]) -> Optional[str]:
-        raw = DataCleaner.deep_get(item, ["synopsis", "description", "summary", "scope", "body"])
-        if not DataCleaner.is_valid(raw): return None
+    def clean_summary(item: Dict[str, Any]) -> str:
+        raw = item.get("synopsis") or item.get("description") or item.get("summary") or item.get("title") or "Not Provided"
         clean_text = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', '', str(raw)).strip())
+        if not DataCleaner.is_valid(clean_text) or len(clean_text) < 3:
+            return "Not Provided"
         return clean_text[:250].rsplit(' ', 1)[0] + "..." if len(clean_text) > 250 else clean_text
 
     @staticmethod
-    def clean_solicitation_id(item: Dict[str, Any]) -> Optional[str]:
-        sol = DataCleaner.deep_get(item, ["solicitation_number", "solicitation_id", "notice_id", "rfp_number"])
-        return str(sol).strip() if DataCleaner.is_valid(sol) else None
+    def clean_solicitation_id(item: Dict[str, Any]) -> str:
+        sol = item.get("solicitation_number") or item.get("solicitation_id") or item.get("notice_id")
+        return str(sol).strip() if DataCleaner.is_valid(sol) else "Not Provided"
 
     @staticmethod
-    def clean_est_value(item: Dict[str, Any]) -> Optional[str]:
-        val = DataCleaner.deep_get(item, ["estimated_value", "award_amount", "value", "potential_value", "budget"])
-        if not DataCleaner.is_valid(val): return None
+    def clean_est_value(item: Dict[str, Any]) -> str:
+        val = item.get("estimated_value") or item.get("award_amount") or item.get("value") or item.get("potential_value")
+        if not DataCleaner.is_valid(val): return "Not Disclosed"
         try:
             clean_val = str(val).replace("$", "").replace(",", "").strip()
             num = float(clean_val)
             if num > 0: return f"${num:,.2f}"
         except (ValueError, TypeError):
             return str(val)
-        return None
-
-    @staticmethod
-    def get_enrichment_data(item: Dict[str, Any]) -> Dict[str, str]:
-        """Finds secondary metadata to enrich output quality when standard fields are missing."""
-        extras = {}
-        
-        set_aside = DataCleaner.deep_get(item, ["set_aside", "type_of_set_aside", "set_aside_description"])
-        if DataCleaner.is_valid(set_aside) and str(set_aside).lower() != "unrestricted":
-            extras["Set-Aside"] = str(set_aside).strip()
-            
-        category = DataCleaner.deep_get(item, ["naics_title", "naics_description", "category", "psc_description"])
-        if DataCleaner.is_valid(category):
-            extras["Category"] = str(category).strip()
-            
-        posted_date = DataCleaner.deep_get(item, ["posted_date", "date_posted", "issue_date"])
-        if DataCleaner.is_valid(posted_date):
-            try:
-                dt = datetime.fromisoformat(str(posted_date).replace("Z", "+00:00"))
-                extras["Posted"] = dt.strftime("%d-%b-%Y")
-            except Exception:
-                extras["Posted"] = str(posted_date)[:10]
-
-        return extras
+        return "Not Disclosed"
 
 # ==============================================================================
 # 4. UNIFIED RESILIENT HTTP CLIENT
@@ -289,24 +249,16 @@ class ResilientHttpClient:
             logger.error(f"HTTP GET failed for {url}: {e}")
             return {}
 
-    def get_bytes_safe(self, url: str) -> Optional[bytes]:
+    def get_bytes_safe(self, url: str, api_key: str = None) -> Optional[bytes]:
         try:
-            with self.session.get(url, stream=True, timeout=30) as response:
+            params = {"api_key": api_key} if api_key and "highergov.com" in url else None
+            with self.session.get(url, params=params, stream=True, timeout=30) as response:
                 response.raise_for_status()
-                max_bytes = self.max_file_size_mb * 1024 * 1024
                 content_length = response.headers.get('content-length')
-                if content_length and int(content_length) > max_bytes:
+                if content_length and int(content_length) > self.max_file_size_mb * 1024 * 1024:
                     logger.warning(f"File too large ({int(content_length)/1024/1024:.2f}MB), skipping: {url}")
                     return None
-                
-                chunks = []
-                total_size = 0
-                for chunk in response.iter_content(chunk_size=8192):
-                    if chunk:
-                        chunks.append(chunk)
-                        total_size += len(chunk)
-                        if total_size > max_bytes: return None
-                return b"".join(chunks)
+                return response.content
         except requests.exceptions.RequestException as e:
             logger.warning(f"File download failed for {url}: {e}")
             return None
@@ -315,32 +267,30 @@ class ResilientHttpClient:
 # 5. API & SLACK SERVICES
 # ==============================================================================
 class HigherGovClient:
-    def __init__(self, http_client: ResilientHttpClient, api_key: str, filters: Dict[str, str]):
+    def __init__(self, http_client: ResilientHttpClient, api_key: str):
         self.http_client = http_client
         self.api_key = api_key
-        self.filters = filters
 
-    def stream_opportunities(self, naics_code: str) -> Generator[Dict[str, Any], None, None]:
+    def fetch_opportunities(self, naics_code: str) -> List[Dict[str, Any]]:
         url = "https://www.highergov.com/api-external/opportunity/"
-        page = 1
-        while page <= 10:
-            params = {"api_key": self.api_key, "naics_code": naics_code, "page_number": str(page), **self.filters}
-            data = self.http_client.get_json(url, params)
-            results = data.get("results", [])
-            if not results or not isinstance(results, list): break
-            for item in results:
-                if isinstance(item, dict): yield item
-            page += 1
+        params = {
+            "api_key": self.api_key, 
+            "naics_code": naics_code, 
+            "page_number": "1",
+            "is_active": "true"
+        }
+        data = self.http_client.get_json(url, params)
+        return data.get("results", []) if isinstance(data.get("results"), list) else []
 
     def fetch_documents(self, item: Dict[str, Any]) -> List[Dict[str, Any]]:
-        opp_id = DataCleaner.deep_get(item, ["opportunity_id", "key", "solicitation_number"])
+        opp_id = item.get("opportunity_id") or item.get("key") or item.get("solicitation_number")
         if opp_id:
             res = self.http_client.get_json("https://www.highergov.com/api-external/document/", params={"api_key": self.api_key, "opportunity_id": opp_id})
             docs = res.get("results") or res.get("documents") or []
             if docs: return docs
 
-        doc_path = DataCleaner.deep_get(item, ["document_path"])
-        if doc_path and isinstance(doc_path, str):
+        doc_path = item.get("document_path")
+        if doc_path:
             url = doc_path if doc_path.startswith("http") else f"https://www.highergov.com{doc_path}" if doc_path.startswith("/") else "https://www.highergov.com/api-external/document/"
             params = {"api_key": self.api_key, "document_path": doc_path} if not doc_path.startswith("http") and not doc_path.startswith("/") else {"api_key": self.api_key}
             res = self.http_client.get_json(url, params)
@@ -348,18 +298,20 @@ class HigherGovClient:
             if docs: return docs
 
         for key in ["documents", "attachments", "files"]:
-            if isinstance(item.get(key), list) and item[key]: return item[key]
+            if isinstance(item.get(key), list) and item[key]:
+                return item[key]
         return []
 
 class SlackService:
-    def __init__(self, token: str, channel_id: str, sender_name: str, http_client: ResilientHttpClient):
+    def __init__(self, token: str, channel_id: str, sender_name: str, http_client: ResilientHttpClient, api_key: str):
         self.client = WebClient(token=token)
         self.channel_id = channel_id
         self.sender_name = sender_name
         self.http_client = http_client
+        self.api_key = api_key
 
     def post_tender(self, item: Dict[str, Any], highergov_link: str, hg_client: HigherGovClient) -> bool:
-        title = item.get("title") or "Tender Opportunity"
+        title = item.get("title") or "Not Provided"
         agency = DataCleaner.clean_agency(item)
         summary = DataCleaner.clean_summary(item)
         location = DataCleaner.clean_location(item)
@@ -367,61 +319,30 @@ class SlackService:
         due_date = DataCleaner.clean_due_date(item)
         solicitation_id = DataCleaner.clean_solicitation_id(item)
         est_value = DataCleaner.clean_est_value(item)
-        notice_type = DataCleaner.deep_get(item, ["type", "notice_type"])
-        notice_type = str(notice_type).upper() if DataCleaner.is_valid(notice_type) else None
         
-        extras = DataCleaner.get_enrichment_data(item)
+        notice_type = item.get("type") or item.get("notice_type") or "RFP"
+        notice_type = str(notice_type).upper() if DataCleaner.is_valid(notice_type) else "RFP"
 
-        # DYNAMIC BLOCK KIT UI: Completely removes missing/invalid fields automatically
-        blocks = []
-        header_text = title[:145] + "..." if len(title) > 145 else title
-        blocks.append({"type": "header", "text": {"type": "plain_text", "text": f"📌 {header_text}", "emoji": True}})
-
-        fields = []
-        if agency: fields.append({"type": "mrkdwn", "text": f"*Agency:*\n{agency}"})
-        if notice_type: fields.append({"type": "mrkdwn", "text": f"*Type:*\n{notice_type}"})
-        if due_date: fields.append({"type": "mrkdwn", "text": f"*Due Date:*\n{due_date}"})
-        if est_value: fields.append({"type": "mrkdwn", "text": f"*Est. Value:*\n{est_value}"})
-        if solicitation_id: fields.append({"type": "mrkdwn", "text": f"*Solicitation ID:*\n{solicitation_id}"})
-        if "Set-Aside" in extras: fields.append({"type": "mrkdwn", "text": f"*Set-Aside:*\n{extras['Set-Aside']}"})
-        if "Category" in extras: fields.append({"type": "mrkdwn", "text": f"*Category:*\n{extras['Category']}"})
-        if "Posted" in extras: fields.append({"type": "mrkdwn", "text": f"*Posted:*\n{extras['Posted']}"})
-
-        if fields:
-            for i in range(0, len(fields), 10): # Slack limits to 10 fields per section
-                blocks.append({"type": "section", "fields": fields[i:i+10]})
-
-        if summary:
-            blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": f"*Summary:*\n{summary}"}})
-
-        loc_cont_fields = []
-        if location: loc_cont_fields.append({"type": "mrkdwn", "text": f"*Location:*\n{location}"})
-        if contact: loc_cont_fields.append({"type": "mrkdwn", "text": f"*Contact:*\n{contact}"})
-        if loc_cont_fields:
-            blocks.append({"type": "section", "fields": loc_cont_fields})
-
-        blocks.append({
-            "type": "actions",
-            "elements": [{"type": "button", "text": {"type": "plain_text", "text": "View on HigherGov", "emoji": True}, "url": highergov_link, "style": "primary"}]
-        })
-
-        if Config.DRY_RUN:
-            logger.info(f"[DRY RUN] Would post Block Kit to Slack for: {title}")
-            return True
+        main_text = (
+            f"Topic : {agency} — {title} | "
+            f"Summary : {summary} | "
+            f"Location : {location} | "
+            f"Contact: {contact} | "
+            f"Due Date : {due_date} | "
+            f"Solicitation ID : {solicitation_id} | "
+            f"Est. Value : {est_value} | "
+            f"Type : {notice_type}"
+        )
 
         try:
-            main_res = self.client.chat_postMessage(
-                channel=self.channel_id, 
-                text=f"🚨 New Active Tender: {title}", 
-                blocks=blocks, 
-                username=self.sender_name
-            )
+            main_res = self.client.chat_postMessage(channel=self.channel_id, text=main_text, username=self.sender_name)
             parent_ts = main_res["ts"]
+            time.sleep(1)
         except SlackApiError as e:
             logger.error(f"Failed to post main message: {e}")
             return False
 
-        # Memory-Safe Document Uploads
+        # 2. Upload documents into Thread 1
         docs_found = hg_client.fetch_documents(item)
         uploaded_any = False
 
@@ -430,32 +351,42 @@ class SlackService:
             file_name = doc.get("file_name") or doc.get("title") or doc.get("name") or "Tender_Document.pdf"
             
             if file_url:
-                file_bytes = self.http_client.get_bytes_safe(file_url)
+                file_bytes = self.http_client.get_bytes_safe(file_url, api_key=self.api_key)
                 if file_bytes:
                     try:
-                        self.client.files_upload_v2(
-                            channel=self.channel_id,
-                            thread_ts=parent_ts,
-                            filename=file_name,
-                            content=file_bytes, # Zero-Disk I/O
-                            title=file_name
-                        )
-                        uploaded_any = True
+                        ext = os.path.splitext(file_name)[1] or ".pdf"
+                        with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
+                            tmp.write(file_bytes)
+                            tmp_path = tmp.name
+
+                        try:
+                            self.client.files_upload_v2(
+                                channel=self.channel_id,
+                                thread_ts=parent_ts,
+                                filename=file_name,
+                                file=tmp_path,
+                                title=file_name
+                            )
+                            uploaded_any = True
+                            time.sleep(1)
+                        finally:
+                            if os.path.exists(tmp_path):
+                                os.remove(tmp_path)
                     except SlackApiError as e:
                         logger.warning(f"Slack upload failed for {file_name}: {e}.")
-        
-        if not uploaded_any and docs_found:
-            for doc in docs_found[:3]: # Limit fallback links to 3
-                file_url = doc.get("download_url") or doc.get("url") or doc.get("file_url")
-                file_name = doc.get("file_name") or doc.get("title") or doc.get("name") or "Tender_Document.pdf"
-                if file_url:
-                    try:
-                        self.client.chat_postMessage(channel=self.channel_id, thread_ts=parent_ts, text=f"📄 *Document:* <{file_url}|{file_name}>", username=self.sender_name)
-                        uploaded_any = True
-                    except SlackApiError: pass
 
         if not uploaded_any:
-            self.client.chat_postMessage(channel=self.channel_id, thread_ts=parent_ts, text="📄 *Documents:* No attached files published for this solicitation.", username=self.sender_name)
+            try:
+                self.client.chat_postMessage(channel=self.channel_id, thread_ts=parent_ts, text="📄 *Documents:* No attached files published for this solicitation.", username=self.sender_name)
+                time.sleep(1)
+            except SlackApiError: pass
+
+        # 3. Post HigherGov Link into Thread 2
+        try:
+            self.client.chat_postMessage(channel=self.channel_id, thread_ts=parent_ts, text=f"HigherGov Tender Link: {highergov_link}", username=self.sender_name)
+            time.sleep(1)
+        except SlackApiError as e:
+            logger.error(f"Failed to post link: {e}")
 
         return True
 
@@ -468,14 +399,10 @@ def main():
         logger.error("Missing required environment variables: HIGHERGOV_API_KEY, SLACK_BOT_TOKEN")
         return
 
-    if config.DRY_RUN:
-        logger.warning("⚠️ RUNNING IN DRY RUN MODE. No messages will be sent to Slack.")
-
     http_client = ResilientHttpClient(timeout=config.REQUEST_TIMEOUT, max_file_size_mb=config.MAX_FILE_SIZE_MB)
-    state_store = StateStore(config.STATE_DB_PATH)
-    
-    hg_client = HigherGovClient(http_client, config.HIGHERGOV_API_KEY, config.DEFAULT_API_FILTERS)
-    slack_service = SlackService(config.SLACK_BOT_TOKEN, config.SLACK_CHANNEL_ID, config.SENDER_NAME, http_client)
+    state_store = StateStore(config.STATE_FILE_PATH)
+    hg_client = HigherGovClient(http_client, config.HIGHERGOV_API_KEY)
+    slack_service = SlackService(config.SLACK_BOT_TOKEN, config.SLACK_CHANNEL_ID, config.SENDER_NAME, http_client, config.HIGHERGOV_API_KEY)
 
     collected_count = 0
     new_seen_ids = []
@@ -484,13 +411,20 @@ def main():
 
     try:
         for naics_code in config.NAICS_CODES:
-            if collected_count >= config.MAX_TENDERS_PER_RUN: break
+            if collected_count >= config.MAX_TENDERS_PER_RUN:
+                break
 
-            for item in hg_client.stream_opportunities(naics_code):
-                if collected_count >= config.MAX_TENDERS_PER_RUN: break
+            opportunities = hg_client.fetch_opportunities(naics_code)
+            for item in opportunities:
+                if collected_count >= config.MAX_TENDERS_PER_RUN:
+                    break
+                
+                if not isinstance(item, dict):
+                    continue
 
                 opp_id = DataCleaner.get_opp_id(item)
-                if not opp_id or state_store.is_seen(opp_id): continue 
+                if not opp_id or state_store.is_seen(opp_id):
+                    continue
 
                 highergov_link = DataCleaner.build_highergov_url(item)
                 
@@ -502,7 +436,6 @@ def main():
         logger.info(f"✅ Run complete. Successfully processed {collected_count} active tenders.")
     
     finally:
-        state_store.close()
         http_client.session.close()
 
 if __name__ == "__main__":

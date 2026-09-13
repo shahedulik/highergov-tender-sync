@@ -1,4 +1,8 @@
 """
+HigherGov Tender to Slack Notifier (v10.4 - Fully Hardened / Error-Proof)
+Dedup: multi-alias identity + immediate persistence + WAL checkpoint per commit.
+Resilience: circuit breakers, Slack rate-limit retries, self-healing SQLite.
+Output: clean plain-text single-line format.
 Author: Shahedul Islam
 """
 
@@ -7,11 +11,12 @@ import re
 import time
 import json
 import ast
+import html
 import logging
 import sqlite3
 import hashlib
 from datetime import datetime, timezone
-from typing import Optional, List, Dict, Any, Generator
+from typing import Optional, List, Dict, Any, Generator, Callable
 from urllib.parse import quote_plus
 
 import requests
@@ -21,7 +26,7 @@ from slack_sdk import WebClient
 from slack_sdk.errors import SlackApiError
 
 # ==============================================================================
-# 1. CONFIGURATION (Crash-Safe Env Parsing)
+# 1. CONFIGURATION (Crash-Safe Env Parsing + Validation)
 # ==============================================================================
 def _env_int(name: str, default: int) -> int:
     try:
@@ -56,37 +61,75 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # ==============================================================================
-# 2. STATE MANAGEMENT (SQLite - Alias Rows, WAL Checkpoint, Immediate Persistence)
+# 2. STATE MANAGEMENT (Self-Healing SQLite, Checkpoint-per-Commit)
 # ==============================================================================
 class StateStore:
     def __init__(self, db_path: str):
         self.db_path = db_path
         os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
+        try:
+            self._connect_and_init()
+            self.count()  # probe query to detect corruption early
+        except sqlite3.DatabaseError:
+            logger.warning("State DB corrupted; quarantining and rebuilding fresh.")
+            try: self.conn.close()
+            except Exception: pass
+            try: os.replace(self.db_path, f"{self.db_path}.corrupt-{int(time.time())}")
+            except OSError: pass
+            self._connect_and_init()
+
+    def _connect_and_init(self):
         self.conn = sqlite3.connect(self.db_path, timeout=10.0)
         try:
             self.conn.execute("PRAGMA journal_mode=WAL;")
+            self.conn.execute("PRAGMA synchronous=NORMAL;")
         except sqlite3.DatabaseError:
             logger.warning("WAL mode unavailable; using default journal mode.")
         self.conn.execute("PRAGMA busy_timeout=5000;")
         self.conn.execute("CREATE TABLE IF NOT EXISTS seen_ids (id TEXT PRIMARY KEY)")
         self.conn.commit()
 
+    def count(self) -> int:
+        cursor = self.conn.execute("SELECT COUNT(*) FROM seen_ids")
+        return cursor.fetchone()[0]
+
     def is_seen_any(self, ids: List[str]) -> bool:
-        """True if ANY alias of this tender was ever collected."""
         if not ids: return False
         placeholders = ",".join("?" * len(ids))
-        cursor = self.conn.execute(f"SELECT 1 FROM seen_ids WHERE id IN ({placeholders}) LIMIT 1", ids)
-        return cursor.fetchone() is not None
+        try:
+            cursor = self.conn.execute(f"SELECT 1 FROM seen_ids WHERE id IN ({placeholders}) LIMIT 1", ids)
+            return cursor.fetchone() is not None
+        except sqlite3.DatabaseError:
+            logger.critical("State DB read failed; rebuilding and failing open.")
+            self._rebuild()
+            return False
 
     def mark_seen(self, ids: List[str]):
-        """Registers ALL aliases of a tender in one atomic commit."""
         if not ids: return
+        try:
+            self._insert(ids)
+        except sqlite3.DatabaseError:
+            logger.critical("State DB write failed; rebuilding and retrying once.")
+            self._rebuild()
+            self._insert(ids)
+
+    def _insert(self, ids: List[str]):
         self.conn.executemany("INSERT OR IGNORE INTO seen_ids (id) VALUES (?)", [(i,) for i in ids])
         self.conn.commit()
+        # Force main DB file up-to-date so external backups/caches never lose commits
+        try: self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        except sqlite3.DatabaseError: pass
+
+    def _rebuild(self):
+        try: self.conn.close()
+        except Exception: pass
+        try: os.replace(self.db_path, f"{self.db_path}.corrupt-{int(time.time())}")
+        except OSError: pass
+        self._connect_and_init()
 
     def close(self):
         try:
-            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")  # Fold WAL into main DB file
+            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
             self.conn.close()
         except Exception:
             pass
@@ -114,15 +157,18 @@ class DataCleaner:
         return True
 
     @staticmethod
+    def display_text(s: Any) -> str:
+        """Strip HTML tags, unescape entities, collapse whitespace."""
+        clean = re.sub(r'<[^>]+>', '', str(s or ''))
+        clean = html.unescape(clean)
+        return re.sub(r'\s+', ' ', clean).strip()
+
+    @staticmethod
     def normalize_text(s: Any) -> str:
-        return re.sub(r'[^a-z0-9]+', '', str(s or '').lower())
+        return re.sub(r'[^a-z0-9]+', '', html.unescape(str(s or '')).lower())
 
     @staticmethod
     def get_candidate_ids(item: Dict[str, Any]) -> List[str]:
-        """
-        NEVER-COLLECT-AGAIN CORE: returns every stable identifier for a tender.
-        If ANY of these exists in history, the tender is skipped.
-        """
         candidates: List[str] = []
         seen_set = set()
         def add(cid: str):
@@ -130,31 +176,33 @@ class DataCleaner:
                 seen_set.add(cid)
                 candidates.append(cid)
 
-        # Layer 1: All explicit IDs (raw + lowercase forms)
         for key in ["opportunity_id", "key", "solicitation_number", "highergov_id", "notice_id"]:
             val = item.get(key)
             if DataCleaner.is_valid(val):
                 raw = str(val).strip()
-                add(f"id:{raw}")
-                add(f"id:{raw.lower()}")
+                add(raw); add(raw.lower())
+                add(f"id:{raw}"); add(f"id:{raw.lower()}")
 
         url = DataCleaner.build_highergov_url(item)
-        title = str(item.get("title", "")).strip()
+        title = DataCleaner.display_text(item.get("title"))
 
-        # Layer 3: URL alias + legacy alias (keeps old databases valid after upgrade)
         if url != DataCleaner.BASE_URL:
             add(f"url:{hashlib.md5(url.encode('utf-8')).hexdigest()}")
-            add(hashlib.md5(f"{url}|{title}".encode('utf-8')).hexdigest())  # pre-v10.2 format
+            add(hashlib.md5(f"{url}|{title}".encode('utf-8')).hexdigest())
 
-        # Layer 2: Content fingerprint (survives total ID loss / title-case edits)
+        norm_title = DataCleaner.normalize_text(title)
+
         if title:
             fp_src = "|".join([
-                DataCleaner.normalize_text(title),
+                norm_title,
                 DataCleaner.normalize_text(DataCleaner.clean_agency(item)),
                 DataCleaner.normalize_text(item.get("solicitation_number")),
                 str(item.get("response_deadline") or item.get("due_date") or item.get("deadline_date") or "")[:10],
             ])
             add(f"fp:{hashlib.md5(fp_src.encode('utf-8')).hexdigest()}")
+
+        if len(norm_title) >= 30:
+            add(f"tfp:{hashlib.md5(norm_title.encode('utf-8')).hexdigest()}")
 
         return candidates
 
@@ -227,7 +275,8 @@ class DataCleaner:
     def clean_agency(item: Dict[str, Any]) -> Optional[str]:
         agency = item.get("agency_name") or item.get("agency") or item.get("department") or item.get("posted_agency") or item.get("buyer_name")
         if isinstance(agency, dict): agency = agency.get("name") or agency.get("agency_name")
-        return str(agency).strip() if DataCleaner.is_valid(agency) else None
+        if not DataCleaner.is_valid(agency): return None
+        return DataCleaner.display_text(agency) or None
 
     @staticmethod
     def clean_location(item: Dict[str, Any]) -> Optional[str]:
@@ -235,11 +284,11 @@ class DataCleaner:
         if isinstance(loc, list) and loc and isinstance(loc[0], dict): loc = loc[0]
         if isinstance(loc, dict):
             parts = [loc.get("city"), loc.get("state"), loc.get("country")]
-            valid_parts = [str(p).strip() for p in parts if DataCleaner.is_valid(p)]
+            valid_parts = [DataCleaner.display_text(p) for p in parts if DataCleaner.is_valid(p)]
             if valid_parts: return ", ".join(valid_parts)
-        elif DataCleaner.is_valid(loc): return str(loc).strip()
+        elif DataCleaner.is_valid(loc): return DataCleaner.display_text(loc)
         parts = [item.get("city") or item.get("pop_city"), item.get("state") or item.get("pop_state")]
-        valid_parts = [str(p).strip() for p in parts if DataCleaner.is_valid(p)]
+        valid_parts = [DataCleaner.display_text(p) for p in parts if DataCleaner.is_valid(p)]
         return ", ".join(valid_parts) if valid_parts else None
 
     @staticmethod
@@ -251,13 +300,11 @@ class DataCleaner:
         for k in ["primary_contact_name", "contact_name", "point_of_contact_name"]:
             val = item.get(k)
             if DataCleaner.is_valid(val) and not str(val).strip().startswith("{"):
-                name = str(val).strip()
-                break
+                name = DataCleaner.display_text(val); break
         for k in ["primary_contact_title", "contact_title"]:
             val = item.get(k)
             if DataCleaner.is_valid(val) and not str(val).strip().startswith("{"):
-                title = str(val).strip()
-                break
+                title = DataCleaner.display_text(val); break
 
         stack = [(item, 0)]
         while stack:
@@ -290,9 +337,9 @@ class DataCleaner:
                 first = str(contact_obj.get("contact_first_name") or "").strip()
                 last = str(contact_obj.get("contact_last_name") or "").strip()
                 d_name = contact_obj.get("contact_name") or f"{first} {last}".strip()
-                if not name and DataCleaner.is_valid(d_name) and not str(d_name).startswith("{"): name = str(d_name).strip()
+                if not name and DataCleaner.is_valid(d_name) and not str(d_name).startswith("{"): name = DataCleaner.display_text(d_name)
                 d_title = contact_obj.get("contact_title")
-                if not title and DataCleaner.is_valid(d_title) and not str(d_title).startswith("{"): title = str(d_title).strip()
+                if not title and DataCleaner.is_valid(d_title) and not str(d_title).startswith("{"): title = DataCleaner.display_text(d_title)
 
         identity_parts = []
         if name and len(name) < 100: identity_parts.append(name)
@@ -316,11 +363,10 @@ class DataCleaner:
     @staticmethod
     def clean_summary(item: Dict[str, Any]) -> Optional[str]:
         candidates = [item.get("description"), item.get("synopsis"), item.get("summary"), item.get("scope")]
-        title = str(item.get("title", "")).strip().lower()
+        title = DataCleaner.display_text(item.get("title")).lower()
         for raw in candidates:
             if not DataCleaner.is_valid(raw): continue
-            clean_text = re.sub(r'<[^>]+>', '', str(raw))
-            clean_text = re.sub(r'\s+', ' ', clean_text).strip()
+            clean_text = DataCleaner.display_text(raw)
             if len(clean_text) < 20: continue
             lower_text = clean_text.lower()
             if lower_text in DataCleaner.INVALID_VALUES or lower_text == title: continue
@@ -349,7 +395,6 @@ class DataCleaner:
 
     @staticmethod
     def clean_est_value(item: Dict[str, Any]) -> Optional[str]:
-        """POLICY: Budget ranges excluded. Only single confirmed values display."""
         mn = item.get("estimated_value_min") or item.get("award_amount_min") or item.get("budget_min") or item.get("potential_value_min")
         mx = item.get("estimated_value_max") or item.get("award_amount_max") or item.get("budget_max") or item.get("potential_value_max")
         if mn or mx: return None
@@ -368,18 +413,20 @@ class DataCleaner:
         extras = {}
         set_aside = item.get("set_aside") or item.get("type_of_set_aside")
         if DataCleaner.is_valid(set_aside) and str(set_aside).lower() != "unrestricted":
-            extras["Set-Aside"] = str(set_aside).strip()
+            extras["Set-Aside"] = DataCleaner.display_text(set_aside)
         category = item.get("naics_title") or item.get("naics_description") or item.get("category")
-        if DataCleaner.is_valid(category): extras["Category"] = str(category).strip()
+        if DataCleaner.is_valid(category): extras["Category"] = DataCleaner.display_text(category)
         return extras
 
 # ==============================================================================
-# 4. UNIFIED RESILIENT HTTP CLIENT
+# 4. RESILIENT HTTP CLIENT (Circuit Breaker + Auth Detection)
 # ==============================================================================
 class ResilientHttpClient:
     def __init__(self, timeout: int = 15, max_file_size_mb: int = 50):
         self.timeout = timeout
         self.max_file_size_mb = max_file_size_mb
+        self.auth_failed = False
+        self.consecutive_failures = 0
         self.session = self._create_session()
 
     def _create_session(self) -> requests.Session:
@@ -390,12 +437,22 @@ class ResilientHttpClient:
         session.mount('https://', adapter)
         return session
 
+    def unhealthy(self) -> bool:
+        return self.auth_failed or self.consecutive_failures >= 5
+
     def get_json(self, url: str, params: Dict[str, Any] = None) -> Dict[str, Any]:
         try:
             response = self.session.get(url, params=params, timeout=self.timeout)
+            if response.status_code in (401, 403):
+                self.auth_failed = True
+                logger.critical(f"HigherGov auth rejected ({response.status_code}). Check HIGHERGOV_API_KEY.")
+                return {}
             response.raise_for_status()
-            return response.json()
+            data = response.json()
+            self.consecutive_failures = 0
+            return data if isinstance(data, dict) else {}
         except (requests.exceptions.RequestException, ValueError) as e:
+            self.consecutive_failures += 1
             logger.error(f"HTTP GET failed for {url}: {e}")
             return {}
 
@@ -423,7 +480,7 @@ class ResilientHttpClient:
             return None
 
 # ==============================================================================
-# 5. API & SLACK SERVICES
+# 5. API & SLACK SERVICES (Rate-Limit Aware)
 # ==============================================================================
 class HigherGovClient:
     FEDERAL_URL = "https://www.highergov.com/api-external/opportunity/"
@@ -442,7 +499,7 @@ class HigherGovClient:
 
     def stream_opportunities(self, naics_code: str, endpoint_url: str, max_pages: int) -> Generator[Dict[str, Any], None, None]:
         page = 1
-        while page <= max_pages:
+        while page <= max_pages and not self.http_client.unhealthy():
             params = {"api_key": self.api_key, "naics_code": naics_code, "page_number": str(page), "is_active": "true"}
             data = self.http_client.get_json(endpoint_url, params)
             results = self._extract_results(data)
@@ -486,23 +543,40 @@ class SlackService:
         self.max_docs = max_docs
         self.include_extras = include_extras
 
-    def _safe_message(self, text: str, thread_ts: Optional[str] = None) -> Optional[str]:
-        try:
-            kwargs = {"channel": self.channel_id, "text": text, "username": self.sender_name}
-            if thread_ts: kwargs["thread_ts"] = thread_ts
-            res = self.client.chat_postMessage(**kwargs)
-            time.sleep(1)
-            return res.get("ts")
-        except SlackApiError as e:
-            logger.error(f"Slack message failed: {e}")
-            return None
-        except Exception as e:
-            logger.error(f"Unexpected Slack error: {e}")
-            return None
+    def _call_with_retry(self, func: Callable, **kwargs):
+        """All Slack calls route here: honors 429 retry-after, backs off on 5xx."""
+        for attempt in range(3):
+            try:
+                return func(**kwargs)
+            except SlackApiError as e:
+                status = getattr(e.response, "status_code", None)
+                if attempt < 2 and status == 429:
+                    headers = getattr(e.response, "headers", None) or {}
+                    wait = int(headers.get("retry-after", 3) or 3)
+                    logger.warning(f"Slack rate limited; waiting {wait}s.")
+                    time.sleep(min(wait, 30) + 1)
+                    continue
+                if attempt < 2 and status in (500, 502, 503, 504):
+                    time.sleep(2 * (attempt + 1))
+                    continue
+                logger.error(f"Slack call failed permanently: {e}")
+                return None
+            except Exception as e:
+                logger.error(f"Unexpected Slack error: {e}")
+                return None
+        return None
 
-    def post_tender(self, item: Dict[str, Any], highergov_link: str, hg_client: HigherGovClient) -> bool:
-        raw_title = item.get("title")
-        title = str(raw_title).strip() if DataCleaner.is_valid(raw_title) else "Tender Opportunity"
+    def _safe_message(self, text: str, thread_ts: Optional[str] = None, unfurl: bool = True) -> Optional[str]:
+        kwargs = {"channel": self.channel_id, "text": text, "username": self.sender_name,
+                  "unfurl_links": unfurl, "unfurl_media": unfurl}
+        if thread_ts: kwargs["thread_ts"] = thread_ts
+        res = self._call_with_retry(self.client.chat_postMessage, **kwargs)
+        if res: time.sleep(1)
+        return res.get("ts") if res else None
+
+    def post_tender(self, item: Dict[str, Any], highergov_link: str, hg_client: HigherGovClient,
+                    on_main_posted: Optional[Callable[[], None]] = None) -> bool:
+        title = DataCleaner.display_text(item.get("title")) or "Tender Opportunity"
         display_title = title[:300] + ("..." if len(title) > 300 else "")
 
         agency = DataCleaner.clean_agency(item)
@@ -537,6 +611,12 @@ class SlackService:
         if not parent_ts:
             return False
 
+        # Commit identity IMMEDIATELY after main post success (closes crash-during-upload window)
+        if on_main_posted:
+            try: on_main_posted()
+            except Exception as e:
+                logger.critical(f"Immediate state commit failed: {e}")
+
         docs_found = hg_client.fetch_documents(item)[:self.max_docs]
         fallback_links = []
 
@@ -549,27 +629,28 @@ class SlackService:
             if not file_bytes:
                 fallback_links.append(f"<{file_url}|{file_name}>")
                 continue
-            try:
-                self.client.files_upload_v2(channel=self.channel_id, thread_ts=parent_ts, filename=file_name, content=file_bytes, title=file_name)
-                time.sleep(1)
-            except Exception as e:
-                logger.warning(f"Upload failed for {file_name}: {e}")
-                fallback_links.append(f"<{file_url}|{file_name}>")
+            res = self._call_with_retry(
+                self.client.files_upload_v2,
+                channel=self.channel_id, thread_ts=parent_ts,
+                filename=file_name, content=file_bytes, title=file_name
+            )
+            if res: time.sleep(1)
+            else: fallback_links.append(f"<{file_url}|{file_name}>")
 
         reply_parts = []
         if fallback_links:
             reply_parts.append("Attached Documents: " + ", ".join(fallback_links[:5]))
         reply_parts.append(f"HigherGov Tender Link: {highergov_link}")
-        self._safe_message(" | ".join(reply_parts), thread_ts=parent_ts)
+        self._safe_message(" | ".join(reply_parts), thread_ts=parent_ts, unfurl=False)
         return True
 
 # ==============================================================================
-# 6. ORCHESTRATOR (Alias-Based Dedup, Immediate Persistence, Per-Item Isolation)
+# 6. ORCHESTRATOR (Circuit Breakers, Diagnostics, Statistics)
 # ==============================================================================
 def main():
     config = Config()
-    if not config.HIGHERGOV_API_KEY or not config.SLACK_BOT_TOKEN:
-        logger.error("Missing required environment variables: HIGHERGOV_API_KEY, SLACK_BOT_TOKEN")
+    if not config.HIGHERGOV_API_KEY or not config.SLACK_BOT_TOKEN or not config.SLACK_CHANNEL_ID:
+        logger.error("Missing required environment variables: HIGHERGOV_API_KEY, SLACK_BOT_TOKEN, SLACK_CHANNEL_ID")
         return
     if not config.NAICS_CODES:
         logger.error("No NAICS codes configured.")
@@ -578,11 +659,10 @@ def main():
     http_client = None
     state_store = None
     collected_count = 0
+    stats = {"posted": 0, "duplicate_skipped": 0, "expired_skipped": 0, "unidentifiable": 0}
 
-    ENDPOINTS = [
-        HigherGovClient.FEDERAL_URL,
-        HigherGovClient.STATE_LOCAL_URL
-    ]
+    ENDPOINTS = [HigherGovClient.FEDERAL_URL, HigherGovClient.STATE_LOCAL_URL]
+    abort_run = False
 
     try:
         http_client = ResilientHttpClient(timeout=config.REQUEST_TIMEOUT, max_file_size_mb=config.MAX_FILE_SIZE_MB)
@@ -590,40 +670,62 @@ def main():
         hg_client = HigherGovClient(http_client, config.HIGHERGOV_API_KEY)
         slack_service = SlackService(config.SLACK_BOT_TOKEN, config.SLACK_CHANNEL_ID, config.SENDER_NAME, http_client, config.HIGHERGOV_API_KEY, config.MAX_DOCS_PER_TENDER, config.INCLUDE_EXTRA_FIELDS)
 
+        known = state_store.count()
+        logger.info(f"State loaded: {known} known aliases.")
+        if known == 0:
+            logger.warning("State DB is EMPTY. If this is not your first run, your storage is ephemeral "
+                           "(e.g., GitHub Actions without the cache step) and duplicates WILL occur.")
+
         in_run_seen = set()
         logger.info(f"Starting dual-jurisdiction fetch. Target: {config.MAX_TENDERS_PER_RUN} active tenders.")
 
         for naics_code in config.NAICS_CODES:
+            if abort_run: break
             for endpoint_url in ENDPOINTS:
-                if collected_count >= config.MAX_TENDERS_PER_RUN: break
+                if abort_run or collected_count >= config.MAX_TENDERS_PER_RUN: break
 
                 for item in hg_client.stream_opportunities(naics_code, endpoint_url, config.MAX_PAGES_TO_FETCH):
                     if collected_count >= config.MAX_TENDERS_PER_RUN: break
+                    if http_client.unhealthy():
+                        logger.critical("Stopping run: HigherGov API unreachable or auth failed.")
+                        abort_run = True
+                        break
 
                     try:
                         candidates = DataCleaner.get_candidate_ids(item)
                         if not candidates:
-                            continue  # Unidentifiable tender = unsafe to post (cannot dedup)
+                            stats["unidentifiable"] += 1
+                            continue
 
-                        # NEVER-COLLECT-AGAIN: skip if ANY alias seen this run or ever before
                         if any(c in in_run_seen for c in candidates) or state_store.is_seen_any(candidates):
+                            stats["duplicate_skipped"] += 1
+                            logger.debug(f"Duplicate skipped: {candidates[0]}")
                             continue
 
                         if DataCleaner.is_expired(item):
                             in_run_seen.update(candidates)
-                            state_store.mark_seen(candidates)  # Burn expired tenders permanently
+                            state_store.mark_seen(candidates)
+                            stats["expired_skipped"] += 1
                             continue
 
                         highergov_link = DataCleaner.build_highergov_url(item)
-                        if slack_service.post_tender(item, highergov_link, hg_client):
-                            in_run_seen.update(candidates)
-                            state_store.mark_seen(candidates)  # Immediate, crash-safe persistence
+                        committed = {"done": False}
+                        def _commit(cands=candidates):
+                            if not committed["done"]:
+                                in_run_seen.update(cands)
+                                state_store.mark_seen(cands)
+                                committed["done"] = True
+
+                        if slack_service.post_tender(item, highergov_link, hg_client, on_main_posted=_commit):
+                            _commit()  # idempotent safety net
                             collected_count += 1
+                            stats["posted"] += 1
+                            logger.info(f"Posted tender ({len(candidates)} aliases registered): {str(item.get('title', ''))[:60]}")
                     except Exception as e:
                         logger.error(f"Item processing failed (skipping): {e}")
                         continue
 
-        logger.info(f"✅ Run complete. Successfully processed {collected_count} active tenders.")
+        logger.info(f"✅ Run complete. Stats: {stats}")
 
     except Exception as e:
         logger.critical(f"Fatal run error: {e}")

@@ -1,4 +1,7 @@
 """
+HigherGov Tender to Slack Notifier (v10.2 - Never-Collect-Again Build)
+Dedup: Multi-Alias Identity + Content Fingerprint + Legacy Compat + In-Run Set.
+Output: Plain-text single-line. No budget ranges, no Source, no Posted date.
 Author: Shahedul Islam
 """
 

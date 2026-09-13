@@ -1,5 +1,8 @@
 """
-Shahedul Islam
+HigherGov Tender to Slack Notifier (v10.1 - Clean Production Format)
+Output: Plain-text single-line. No budget ranges, no Source, no Posted date.
+Engine: Dual-Jurisdiction Routing, Crash-Safe State, Bounded I/O, Error-Proof.
+Author: Shahedul Islam
 """
 
 import os
@@ -24,26 +27,29 @@ from slack_sdk.errors import SlackApiError
 # 1. CONFIGURATION (Crash-Safe Env Parsing)
 # ==============================================================================
 def _env_int(name: str, default: int) -> int:
-    """Safely parse integer env vars; never crash on malformed input."""
     try:
         return int(str(os.getenv(name, "")).strip() or default)
     except (TypeError, ValueError):
         return default
+
+def _env_bool(name: str, default: bool = True) -> bool:
+    return str(os.getenv(name, "")).strip().lower() in ("true", "1", "yes") if os.getenv(name) is not None else default
 
 class Config:
     HIGHERGOV_API_KEY: str = os.getenv("HIGHERGOV_API_KEY", "").strip()
     SLACK_BOT_TOKEN: str = os.getenv("SLACK_BOT_TOKEN", "").strip()
     SLACK_CHANNEL_ID: str = os.getenv("SLACK_CHANNEL_ID", "").strip()
     SENDER_NAME: str = os.getenv("SENDER_NAME", "Shahedul Islam")
-    
+
     MAX_TENDERS_PER_RUN: int = _env_int("MAX_TENDERS_PER_RUN", 10)
     NAICS_CODES: List[str] = [c.strip() for c in os.getenv("NAICS_CODES", "541511,541512,541519,423430,518210,541430,541810,512191,711510,541611,561110,561499,611430,611710,813410,722310,424410,423990,424990,523930").split(",") if c.strip()]
-    
+
     STATE_DB_PATH: str = os.getenv("STATE_DB_PATH", "seen_ids.db")
     REQUEST_TIMEOUT: int = _env_int("REQUEST_TIMEOUT", 15)
     MAX_FILE_SIZE_MB: int = _env_int("MAX_FILE_SIZE_MB", 50)
     MAX_PAGES_TO_FETCH: int = _env_int("MAX_PAGES_TO_FETCH", 5)
-    MAX_DOCS_PER_TENDER: int = 10
+    MAX_DOCS_PER_TENDER: int = _env_int("MAX_DOCS_PER_TENDER", 10)
+    INCLUDE_EXTRA_FIELDS: bool = _env_bool("INCLUDE_EXTRA_FIELDS", True)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -82,7 +88,7 @@ class StateStore:
         except Exception: pass
 
 # ==============================================================================
-# 3. STRICT DATA CLEANING (Universal Date Parsing, Iterative Scanning)
+# 3. STRICT DATA CLEANING (Production-Grade Formatting)
 # ==============================================================================
 class DataCleaner:
     INVALID_VALUES = {
@@ -112,7 +118,6 @@ class DataCleaner:
 
     @staticmethod
     def parse_date(raw: Any) -> Optional[datetime]:
-        """Universal parser: ISO, epoch sec/ms, and common US formats. Always tz-aware (UTC)."""
         if raw is None: return None
         if isinstance(raw, (int, float)): return DataCleaner._from_epoch(float(raw))
         s = str(raw).strip()
@@ -134,7 +139,7 @@ class DataCleaner:
     def is_expired(item: Dict[str, Any]) -> bool:
         raw_date = item.get("response_deadline") or item.get("due_date") or item.get("deadline_date") or item.get("close_date")
         dt = DataCleaner.parse_date(raw_date)
-        if dt is None: return False  # Never drop data we cannot parse
+        if dt is None: return False
         return dt < datetime.now(timezone.utc)
 
     @staticmethod
@@ -200,17 +205,23 @@ class DataCleaner:
 
     @staticmethod
     def clean_contact(item: Dict[str, Any]) -> Optional[str]:
+        """Production format: Name (email, phone)"""
         email_pattern = re.compile(r'[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}')
         phone_pattern = re.compile(r'(?:\+?\d{1,3}[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}')
-        name, email, phone = None, None, None
+        name, title, email, phone = None, None, None, None
 
         for k in ["primary_contact_name", "contact_name", "point_of_contact_name"]:
             val = item.get(k)
             if DataCleaner.is_valid(val) and not str(val).strip().startswith("{"):
                 name = str(val).strip()
                 break
+        for k in ["primary_contact_title", "contact_title"]:
+            val = item.get(k)
+            if DataCleaner.is_valid(val) and not str(val).strip().startswith("{"):
+                title = str(val).strip()
+                break
 
-        # Iterative, depth-capped traversal (no RecursionError, scans lists too)
+        # Iterative, depth-capped traversal for email/phone (no RecursionError)
         stack = [(item, 0)]
         while stack:
             obj, depth = stack.pop()
@@ -242,13 +253,20 @@ class DataCleaner:
                 first = str(contact_obj.get("contact_first_name") or "").strip()
                 last = str(contact_obj.get("contact_last_name") or "").strip()
                 d_name = contact_obj.get("contact_name") or f"{first} {last}".strip()
-                if DataCleaner.is_valid(d_name) and not str(d_name).startswith("{"): name = str(d_name).strip()
+                if not name and DataCleaner.is_valid(d_name) and not str(d_name).startswith("{"): name = str(d_name).strip()
+                d_title = contact_obj.get("contact_title")
+                if not title and DataCleaner.is_valid(d_title) and not str(d_title).startswith("{"): title = str(d_title).strip()
 
-        parts = []
-        if name and len(name) < 100: parts.append(name)
-        if email: parts.append(f"({email})")
-        if phone: parts.append(f"[{phone}]")
-        return " ".join(parts) if parts else None
+        identity_parts = []
+        if name and len(name) < 100: identity_parts.append(name)
+        if title and len(title) < 100: identity_parts.append(title)
+        identity = " - ".join(identity_parts) if identity_parts else ""
+
+        methods = [m for m in [email, phone] if m]
+        if identity and methods: return f"{identity} ({', '.join(methods)})"
+        if identity: return identity
+        if methods: return ", ".join(methods)
+        return None
 
     @staticmethod
     def clean_due_date(item: Dict[str, Any]) -> Optional[str]:
@@ -270,7 +288,7 @@ class DataCleaner:
             lower_text = clean_text.lower()
             if lower_text in DataCleaner.INVALID_VALUES or lower_text == title: continue
             if any(p in lower_text for p in ["this is a solicitation", "see attached", "refer to attached"]): continue
-            return clean_text[:250].rsplit(' ', 1)[0] + "..." if len(clean_text) > 250 else clean_text
+            return clean_text[:600].rsplit(' ', 1)[0] + "..." if len(clean_text) > 600 else clean_text
         return None
 
     @staticmethod
@@ -279,26 +297,49 @@ class DataCleaner:
         return str(sol).strip() if DataCleaner.is_valid(sol) else None
 
     @staticmethod
-    def clean_est_value(item: Dict[str, Any]) -> Optional[str]:
-        val = item.get("estimated_value") or item.get("award_amount") or item.get("value") or item.get("potential_value")
-        if not DataCleaner.is_valid(val): return None
+    def _to_float(v: Any) -> Optional[float]:
+        if v is None or isinstance(v, bool): return None
+        if isinstance(v, (int, float)): return float(v) if v > 0 else None
         try:
-            clean_val = str(val).replace("$", "").replace(",", "").strip()
-            num = float(clean_val)
-            if num > 0: return f"${num:,.2f}"
-        except (ValueError, TypeError): return str(val)
-        return None
+            f = float(str(v).replace("$", "").replace(",", "").strip())
+            return f if f > 0 else None
+        except (ValueError, TypeError):
+            return None
+
+    @staticmethod
+    def _fmt_money(num: float) -> str:
+        return f"${num:,.0f}" if float(num).is_integer() else f"${num:,.2f}"
+
+    @staticmethod
+    def clean_est_value(item: Dict[str, Any]) -> Optional[str]:
+        """POLICY: Budget ranges are excluded entirely. Only single confirmed values display."""
+        # If the payload carries range data (min/max keys), omit the field completely
+        mn = item.get("estimated_value_min") or item.get("award_amount_min") or item.get("budget_min") or item.get("potential_value_min")
+        mx = item.get("estimated_value_max") or item.get("award_amount_max") or item.get("budget_max") or item.get("potential_value_max")
+        if mn or mx:
+            return None
+
+        val = item.get("estimated_value") or item.get("award_amount") or item.get("value") or item.get("potential_value") or item.get("budget")
+        if not DataCleaner.is_valid(val): return None
+        if isinstance(val, (int, float)):
+            return DataCleaner._fmt_money(float(val))
+        s = str(val).strip()
+        # String range like "$150,000 - $400,000" or "150000:400000" -> omit per policy
+        if re.search(r'\d\s*(?:-|–|:|to)\s*\$?\d', s, re.I):
+            return None
+        num = DataCleaner._to_float(s)
+        if num is not None: return DataCleaner._fmt_money(num)
+        return s if len(s) < 60 else None
 
     @staticmethod
     def get_enrichment_data(item: Dict[str, Any]) -> Dict[str, str]:
+        """POLICY: Posted date removed. Only Set-Aside and Category remain."""
         extras = {}
         set_aside = item.get("set_aside") or item.get("type_of_set_aside")
         if DataCleaner.is_valid(set_aside) and str(set_aside).lower() != "unrestricted":
             extras["Set-Aside"] = str(set_aside).strip()
         category = item.get("naics_title") or item.get("naics_description") or item.get("category")
         if DataCleaner.is_valid(category): extras["Category"] = str(category).strip()
-        posted = DataCleaner.parse_date(item.get("posted_date") or item.get("date_posted"))
-        if posted: extras["Posted"] = posted.strftime("%d-%b-%Y")
         return extras
 
 # ==============================================================================
@@ -328,7 +369,6 @@ class ResilientHttpClient:
             return {}
 
     def get_bytes_safe(self, url: str, api_key: str = None) -> Optional[bytes]:
-        """Bounded streaming download: header check AND running byte counter."""
         try:
             params = {"api_key": api_key} if api_key and "highergov.com" in url else None
             max_bytes = self.max_file_size_mb * 1024 * 1024
@@ -352,7 +392,7 @@ class ResilientHttpClient:
             return None
 
 # ==============================================================================
-# 5. API & SLACK SERVICES (Dual-Jurisdiction, Fully Guarded)
+# 5. API & SLACK SERVICES (Dual-Jurisdiction, Plain-Text Output)
 # ==============================================================================
 class HigherGovClient:
     FEDERAL_URL = "https://www.highergov.com/api-external/opportunity/"
@@ -369,7 +409,7 @@ class HigherGovClient:
             if isinstance(val, list): return val
         return []
 
-    def stream_opportunities(self, naics_code: str, endpoint_url: str, source_type: str, max_pages: int) -> Generator[Dict[str, Any], None, None]:
+    def stream_opportunities(self, naics_code: str, endpoint_url: str, max_pages: int) -> Generator[Dict[str, Any], None, None]:
         page = 1
         while page <= max_pages:
             params = {"api_key": self.api_key, "naics_code": naics_code, "page_number": str(page), "is_active": "true"}
@@ -378,19 +418,16 @@ class HigherGovClient:
             if not results: break
             for item in results:
                 if isinstance(item, dict):
-                    item['_source_type'] = source_type
                     yield item
             page += 1
 
     def fetch_documents(self, item: Dict[str, Any]) -> List[Dict[str, Any]]:
-        # 1. Opportunity ID lookup
         opp_id = item.get("opportunity_id") or item.get("key") or item.get("solicitation_number")
         if opp_id:
             res = self.http_client.get_json("https://www.highergov.com/api-external/document/", params={"api_key": self.api_key, "opportunity_id": opp_id})
             docs = self._extract_results(res)
             if docs: return docs
 
-        # 2. Direct document_path (restored branch)
         doc_path = item.get("document_path")
         if isinstance(doc_path, str) and doc_path.strip():
             doc_path = doc_path.strip()
@@ -404,22 +441,21 @@ class HigherGovClient:
             docs = self._extract_results(res)
             if docs: return docs
 
-        # 3. Embedded arrays
         for key in ["documents", "attachments", "files"]:
             if isinstance(item.get(key), list) and item[key]: return item[key]
         return []
 
 class SlackService:
-    def __init__(self, token: str, channel_id: str, sender_name: str, http_client: ResilientHttpClient, api_key: str, max_docs: int):
+    def __init__(self, token: str, channel_id: str, sender_name: str, http_client: ResilientHttpClient, api_key: str, max_docs: int, include_extras: bool):
         self.client = WebClient(token=token)
         self.channel_id = channel_id
         self.sender_name = sender_name
         self.http_client = http_client
         self.api_key = api_key
         self.max_docs = max_docs
+        self.include_extras = include_extras
 
     def _safe_message(self, text: str, thread_ts: Optional[str] = None) -> Optional[str]:
-        """Single guarded entry point for ALL Slack messages. Never raises."""
         try:
             kwargs = {"channel": self.channel_id, "text": text, "username": self.sender_name}
             if thread_ts: kwargs["thread_ts"] = thread_ts
@@ -444,58 +480,58 @@ class SlackService:
         contact = DataCleaner.clean_contact(item)
         due_date = DataCleaner.clean_due_date(item)
         solicitation_id = DataCleaner.clean_solicitation_id(item)
-        est_value = DataCleaner.clean_est_value(item)
+        est_value = DataCleaner.clean_est_value(item)  # Returns None for all range data
         notice_type = item.get("type") or item.get("notice_type")
         notice_type = str(notice_type).upper() if DataCleaner.is_valid(notice_type) else None
-        source_type = item.get("_source_type", "Unknown")
-        extras = DataCleaner.get_enrichment_data(item)
+        extras = DataCleaner.get_enrichment_data(item)  # Set-Aside & Category only
 
-        text = f"*📌 Topic:* *{agency}* — {display_title}" if agency else f"*📌 Topic:* {display_title}"
-        if summary: text += f"\n*📝 Summary:* {summary}"
+        # CLEAN PLAIN-TEXT SINGLE-LINE FORMAT (no Source, no Posted, no budget ranges)
+        parts = [f"Topic : {agency} — {display_title}" if agency else f"Topic : {display_title}"]
+        if summary: parts.append(f"Summary : {summary}")
+        if location: parts.append(f"Location : {location}")
+        if contact: parts.append(f"Contact: {contact}")
+        if est_value: parts.append(f"AI Estimated Budget : {est_value}")
+        if due_date: parts.append(f"Due Date : {due_date}")
 
-        meta_parts = [f"*🏛️ Source:* {source_type}"]
-        if location: meta_parts.append(f"*📍 Location:* {location}")
-        if due_date: meta_parts.append(f"*📅 Due Date:* {due_date}")
-        if est_value: meta_parts.append(f"*💰 Est. Value:* {est_value}")
-        if notice_type: meta_parts.append(f"*🏷️ Type:* {notice_type}")
-        if "Set-Aside" in extras: meta_parts.append(f"*🎯 Set-Aside:* {extras['Set-Aside']}")
-        if "Category" in extras: meta_parts.append(f"*📂 Category:* {extras['Category']}")
-        if "Posted" in extras: meta_parts.append(f"*📢 Posted:* {extras['Posted']}")
-        text += "\n" + " | ".join(meta_parts)
+        if self.include_extras:
+            if solicitation_id: parts.append(f"Solicitation ID : {solicitation_id}")
+            if notice_type: parts.append(f"Type : {notice_type}")
+            if "Set-Aside" in extras: parts.append(f"Set-Aside : {extras['Set-Aside']}")
+            if "Category" in extras: parts.append(f"Category : {extras['Category']}")
 
-        if contact: text += f"\n*📞 Contact:* {contact}"
-        if solicitation_id: text += f"\n*🆔 Solicitation ID:* {solicitation_id}"
+        text = " | ".join(parts)
+        if len(text) > 3950:  # Slack hard limit safety
+            text = text[:3947] + "..."
 
         parent_ts = self._safe_message(text)
         if not parent_ts:
             return False
 
-        # Zero-Disk I/O uploads, bounded doc count, guarded fallbacks
+        # Zero-Disk I/O uploads; single combined thread reply
         docs_found = hg_client.fetch_documents(item)[:self.max_docs]
         fallback_links = []
 
         for doc in docs_found:
             if not isinstance(doc, dict): continue
             file_url = doc.get("download_url") or doc.get("url") or doc.get("file_url")
-            file_name = doc.get("file_name") or doc.get("title") or doc.get("name") or "Tender_Document.pdf"
+            file_name = str(doc.get("file_name") or doc.get("title") or doc.get("name") or "Tender_Document.pdf")[:100]
             if not file_url: continue
             file_bytes = self.http_client.get_bytes_safe(file_url, api_key=self.api_key)
             if not file_bytes:
                 fallback_links.append(f"<{file_url}|{file_name}>")
                 continue
             try:
-                self.client.files_upload_v2(channel=self.channel_id, thread_ts=parent_ts, filename=str(file_name)[:100], content=file_bytes, title=str(file_name)[:100])
+                self.client.files_upload_v2(channel=self.channel_id, thread_ts=parent_ts, filename=file_name, content=file_bytes, title=file_name)
                 time.sleep(1)
             except Exception as e:
                 logger.warning(f"Upload failed for {file_name}: {e}")
                 fallback_links.append(f"<{file_url}|{file_name}>")
 
+        reply_parts = []
         if fallback_links:
-            self._safe_message("📄 *Attached Documents:* " + ", ".join(fallback_links[:5]), thread_ts=parent_ts)
-        elif not docs_found:
-            self._safe_message("📄 *Documents:* No attached files published.", thread_ts=parent_ts)
-
-        self._safe_message(f"🔗 *HigherGov Link:* {highergov_link}", thread_ts=parent_ts)
+            reply_parts.append("Attached Documents: " + ", ".join(fallback_links[:5]))
+        reply_parts.append(f"HigherGov Tender Link: {highergov_link}")
+        self._safe_message(" | ".join(reply_parts), thread_ts=parent_ts)
         return True
 
 # ==============================================================================
@@ -515,27 +551,26 @@ def main():
     collected_count = 0
 
     ENDPOINTS = [
-        (HigherGovClient.FEDERAL_URL, "Federal"),
-        (HigherGovClient.STATE_LOCAL_URL, "State/Local")
+        HigherGovClient.FEDERAL_URL,
+        HigherGovClient.STATE_LOCAL_URL
     ]
 
     try:
         http_client = ResilientHttpClient(timeout=config.REQUEST_TIMEOUT, max_file_size_mb=config.MAX_FILE_SIZE_MB)
         state_store = StateStore(config.STATE_DB_PATH)
         hg_client = HigherGovClient(http_client, config.HIGHERGOV_API_KEY)
-        slack_service = SlackService(config.SLACK_BOT_TOKEN, config.SLACK_CHANNEL_ID, config.SENDER_NAME, http_client, config.HIGHERGOV_API_KEY, config.MAX_DOCS_PER_TENDER)
+        slack_service = SlackService(config.SLACK_BOT_TOKEN, config.SLACK_CHANNEL_ID, config.SENDER_NAME, http_client, config.HIGHERGOV_API_KEY, config.MAX_DOCS_PER_TENDER, config.INCLUDE_EXTRA_FIELDS)
 
-        in_run_seen = set()  # Prevents duplicate posts within a single run
+        in_run_seen = set()
         logger.info(f"Starting dual-jurisdiction fetch. Target: {config.MAX_TENDERS_PER_RUN} active tenders.")
 
         for naics_code in config.NAICS_CODES:
-            for endpoint_url, source_type in ENDPOINTS:
+            for endpoint_url in ENDPOINTS:
                 if collected_count >= config.MAX_TENDERS_PER_RUN: break
 
-                for item in hg_client.stream_opportunities(naics_code, endpoint_url, source_type, config.MAX_PAGES_TO_FETCH):
+                for item in hg_client.stream_opportunities(naics_code, endpoint_url, config.MAX_PAGES_TO_FETCH):
                     if collected_count >= config.MAX_TENDERS_PER_RUN: break
 
-                    # Per-item isolation: one bad payload can never kill the run
                     try:
                         opp_id = DataCleaner.get_opp_id(item)
                         if not opp_id or opp_id in in_run_seen or state_store.is_seen(opp_id):
@@ -543,13 +578,13 @@ def main():
 
                         if DataCleaner.is_expired(item):
                             in_run_seen.add(opp_id)
-                            state_store.mark_seen([opp_id])  # Never re-evaluate expired items
+                            state_store.mark_seen([opp_id])
                             continue
 
                         highergov_link = DataCleaner.build_highergov_url(item)
                         if slack_service.post_tender(item, highergov_link, hg_client):
                             in_run_seen.add(opp_id)
-                            state_store.mark_seen([opp_id])  # Immediate persistence (crash-safe)
+                            state_store.mark_seen([opp_id])
                             collected_count += 1
                     except Exception as e:
                         logger.error(f"Item processing failed (skipping): {e}")

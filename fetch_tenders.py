@@ -1,7 +1,4 @@
 """
-HigherGov Tender to Slack Notifier (v10.1 - Clean Production Format)
-Output: Plain-text single-line. No budget ranges, no Source, no Posted date.
-Engine: Dual-Jurisdiction Routing, Crash-Safe State, Bounded I/O, Error-Proof.
 Author: Shahedul Islam
 """
 
@@ -59,7 +56,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # ==============================================================================
-# 2. STATE MANAGEMENT (SQLite - Path-Safe, WAL-Fallback, Immediate Persistence)
+# 2. STATE MANAGEMENT (SQLite - Alias Rows, WAL Checkpoint, Immediate Persistence)
 # ==============================================================================
 class StateStore:
     def __init__(self, db_path: str):
@@ -74,21 +71,28 @@ class StateStore:
         self.conn.execute("CREATE TABLE IF NOT EXISTS seen_ids (id TEXT PRIMARY KEY)")
         self.conn.commit()
 
-    def is_seen(self, item_id: str) -> bool:
-        cursor = self.conn.execute("SELECT 1 FROM seen_ids WHERE id = ?", (item_id,))
+    def is_seen_any(self, ids: List[str]) -> bool:
+        """True if ANY alias of this tender was ever collected."""
+        if not ids: return False
+        placeholders = ",".join("?" * len(ids))
+        cursor = self.conn.execute(f"SELECT 1 FROM seen_ids WHERE id IN ({placeholders}) LIMIT 1", ids)
         return cursor.fetchone() is not None
 
-    def mark_seen(self, item_ids: List[str]):
-        if not item_ids: return
-        self.conn.executemany("INSERT OR IGNORE INTO seen_ids (id) VALUES (?)", [(i,) for i in item_ids])
+    def mark_seen(self, ids: List[str]):
+        """Registers ALL aliases of a tender in one atomic commit."""
+        if not ids: return
+        self.conn.executemany("INSERT OR IGNORE INTO seen_ids (id) VALUES (?)", [(i,) for i in ids])
         self.conn.commit()
 
     def close(self):
-        try: self.conn.close()
-        except Exception: pass
+        try:
+            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")  # Fold WAL into main DB file
+            self.conn.close()
+        except Exception:
+            pass
 
 # ==============================================================================
-# 3. STRICT DATA CLEANING (Production-Grade Formatting)
+# 3. STRICT DATA CLEANING + MULTI-ALIAS IDENTITY
 # ==============================================================================
 class DataCleaner:
     INVALID_VALUES = {
@@ -97,6 +101,7 @@ class DataCleaner:
         "tbd", "tba", "to be determined", "to be announced"
     }
     DATE_FORMATS = ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d", "%m/%d/%Y", "%m/%d/%Y %H:%M", "%d-%b-%Y")
+    BASE_URL = "https://www.highergov.com/contract-opportunity/"
 
     @staticmethod
     def is_valid(value: Any) -> bool:
@@ -107,6 +112,51 @@ class DataCleaner:
         if val_str in DataCleaner.INVALID_VALUES: return False
         if len(val_str.split()) == 1 and val_str in ["solicitation", "rfp", "ifb", "rfq", "notice", "contract", "award"]: return False
         return True
+
+    @staticmethod
+    def normalize_text(s: Any) -> str:
+        return re.sub(r'[^a-z0-9]+', '', str(s or '').lower())
+
+    @staticmethod
+    def get_candidate_ids(item: Dict[str, Any]) -> List[str]:
+        """
+        NEVER-COLLECT-AGAIN CORE: returns every stable identifier for a tender.
+        If ANY of these exists in history, the tender is skipped.
+        """
+        candidates: List[str] = []
+        seen_set = set()
+        def add(cid: str):
+            if cid and cid not in seen_set:
+                seen_set.add(cid)
+                candidates.append(cid)
+
+        # Layer 1: All explicit IDs (raw + lowercase forms)
+        for key in ["opportunity_id", "key", "solicitation_number", "highergov_id", "notice_id"]:
+            val = item.get(key)
+            if DataCleaner.is_valid(val):
+                raw = str(val).strip()
+                add(f"id:{raw}")
+                add(f"id:{raw.lower()}")
+
+        url = DataCleaner.build_highergov_url(item)
+        title = str(item.get("title", "")).strip()
+
+        # Layer 3: URL alias + legacy alias (keeps old databases valid after upgrade)
+        if url != DataCleaner.BASE_URL:
+            add(f"url:{hashlib.md5(url.encode('utf-8')).hexdigest()}")
+            add(hashlib.md5(f"{url}|{title}".encode('utf-8')).hexdigest())  # pre-v10.2 format
+
+        # Layer 2: Content fingerprint (survives total ID loss / title-case edits)
+        if title:
+            fp_src = "|".join([
+                DataCleaner.normalize_text(title),
+                DataCleaner.normalize_text(DataCleaner.clean_agency(item)),
+                DataCleaner.normalize_text(item.get("solicitation_number")),
+                str(item.get("response_deadline") or item.get("due_date") or item.get("deadline_date") or "")[:10],
+            ])
+            add(f"fp:{hashlib.md5(fp_src.encode('utf-8')).hexdigest()}")
+
+        return candidates
 
     @staticmethod
     def _from_epoch(value: float) -> Optional[datetime]:
@@ -171,18 +221,7 @@ class DataCleaner:
         if DataCleaner.is_valid(sol_num):
             return f"https://www.highergov.com/contract-opportunity/?search={quote_plus(str(sol_num))}"
 
-        return f"https://www.highergov.com/contract-opportunity/?search={quote_plus(str(title))}" if title else "https://www.highergov.com/contract-opportunity/"
-
-    @staticmethod
-    def get_opp_id(item: Dict[str, Any]) -> Optional[str]:
-        for key in ["opportunity_id", "key", "solicitation_number", "highergov_id"]:
-            val = item.get(key)
-            if DataCleaner.is_valid(val): return str(val).strip()
-        url = DataCleaner.build_highergov_url(item)
-        title = str(item.get("title", "")).strip()
-        if url != "https://www.highergov.com/contract-opportunity/":
-            return hashlib.md5(f"{url}|{title}".encode('utf-8')).hexdigest()
-        return None
+        return f"https://www.highergov.com/contract-opportunity/?search={quote_plus(str(title))}" if title else DataCleaner.BASE_URL
 
     @staticmethod
     def clean_agency(item: Dict[str, Any]) -> Optional[str]:
@@ -205,7 +244,6 @@ class DataCleaner:
 
     @staticmethod
     def clean_contact(item: Dict[str, Any]) -> Optional[str]:
-        """Production format: Name (email, phone)"""
         email_pattern = re.compile(r'[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}')
         phone_pattern = re.compile(r'(?:\+?\d{1,3}[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}')
         name, title, email, phone = None, None, None, None
@@ -221,7 +259,6 @@ class DataCleaner:
                 title = str(val).strip()
                 break
 
-        # Iterative, depth-capped traversal for email/phone (no RecursionError)
         stack = [(item, 0)]
         while stack:
             obj, depth = stack.pop()
@@ -312,28 +349,22 @@ class DataCleaner:
 
     @staticmethod
     def clean_est_value(item: Dict[str, Any]) -> Optional[str]:
-        """POLICY: Budget ranges are excluded entirely. Only single confirmed values display."""
-        # If the payload carries range data (min/max keys), omit the field completely
+        """POLICY: Budget ranges excluded. Only single confirmed values display."""
         mn = item.get("estimated_value_min") or item.get("award_amount_min") or item.get("budget_min") or item.get("potential_value_min")
         mx = item.get("estimated_value_max") or item.get("award_amount_max") or item.get("budget_max") or item.get("potential_value_max")
-        if mn or mx:
-            return None
+        if mn or mx: return None
 
         val = item.get("estimated_value") or item.get("award_amount") or item.get("value") or item.get("potential_value") or item.get("budget")
         if not DataCleaner.is_valid(val): return None
-        if isinstance(val, (int, float)):
-            return DataCleaner._fmt_money(float(val))
+        if isinstance(val, (int, float)): return DataCleaner._fmt_money(float(val))
         s = str(val).strip()
-        # String range like "$150,000 - $400,000" or "150000:400000" -> omit per policy
-        if re.search(r'\d\s*(?:-|–|:|to)\s*\$?\d', s, re.I):
-            return None
+        if re.search(r'\d\s*(?:-|–|:|to)\s*\$?\d', s, re.I): return None
         num = DataCleaner._to_float(s)
         if num is not None: return DataCleaner._fmt_money(num)
         return s if len(s) < 60 else None
 
     @staticmethod
     def get_enrichment_data(item: Dict[str, Any]) -> Dict[str, str]:
-        """POLICY: Posted date removed. Only Set-Aside and Category remain."""
         extras = {}
         set_aside = item.get("set_aside") or item.get("type_of_set_aside")
         if DataCleaner.is_valid(set_aside) and str(set_aside).lower() != "unrestricted":
@@ -343,7 +374,7 @@ class DataCleaner:
         return extras
 
 # ==============================================================================
-# 4. UNIFIED RESILIENT HTTP CLIENT (Bounded Downloads, JSON-Safe)
+# 4. UNIFIED RESILIENT HTTP CLIENT
 # ==============================================================================
 class ResilientHttpClient:
     def __init__(self, timeout: int = 15, max_file_size_mb: int = 50):
@@ -392,7 +423,7 @@ class ResilientHttpClient:
             return None
 
 # ==============================================================================
-# 5. API & SLACK SERVICES (Dual-Jurisdiction, Plain-Text Output)
+# 5. API & SLACK SERVICES
 # ==============================================================================
 class HigherGovClient:
     FEDERAL_URL = "https://www.highergov.com/api-external/opportunity/"
@@ -480,12 +511,11 @@ class SlackService:
         contact = DataCleaner.clean_contact(item)
         due_date = DataCleaner.clean_due_date(item)
         solicitation_id = DataCleaner.clean_solicitation_id(item)
-        est_value = DataCleaner.clean_est_value(item)  # Returns None for all range data
+        est_value = DataCleaner.clean_est_value(item)
         notice_type = item.get("type") or item.get("notice_type")
         notice_type = str(notice_type).upper() if DataCleaner.is_valid(notice_type) else None
-        extras = DataCleaner.get_enrichment_data(item)  # Set-Aside & Category only
+        extras = DataCleaner.get_enrichment_data(item)
 
-        # CLEAN PLAIN-TEXT SINGLE-LINE FORMAT (no Source, no Posted, no budget ranges)
         parts = [f"Topic : {agency} — {display_title}" if agency else f"Topic : {display_title}"]
         if summary: parts.append(f"Summary : {summary}")
         if location: parts.append(f"Location : {location}")
@@ -500,14 +530,13 @@ class SlackService:
             if "Category" in extras: parts.append(f"Category : {extras['Category']}")
 
         text = " | ".join(parts)
-        if len(text) > 3950:  # Slack hard limit safety
+        if len(text) > 3950:
             text = text[:3947] + "..."
 
         parent_ts = self._safe_message(text)
         if not parent_ts:
             return False
 
-        # Zero-Disk I/O uploads; single combined thread reply
         docs_found = hg_client.fetch_documents(item)[:self.max_docs]
         fallback_links = []
 
@@ -535,7 +564,7 @@ class SlackService:
         return True
 
 # ==============================================================================
-# 6. ORCHESTRATOR (In-Run Dedup, Immediate Persistence, Per-Item Isolation)
+# 6. ORCHESTRATOR (Alias-Based Dedup, Immediate Persistence, Per-Item Isolation)
 # ==============================================================================
 def main():
     config = Config()
@@ -572,19 +601,23 @@ def main():
                     if collected_count >= config.MAX_TENDERS_PER_RUN: break
 
                     try:
-                        opp_id = DataCleaner.get_opp_id(item)
-                        if not opp_id or opp_id in in_run_seen or state_store.is_seen(opp_id):
+                        candidates = DataCleaner.get_candidate_ids(item)
+                        if not candidates:
+                            continue  # Unidentifiable tender = unsafe to post (cannot dedup)
+
+                        # NEVER-COLLECT-AGAIN: skip if ANY alias seen this run or ever before
+                        if any(c in in_run_seen for c in candidates) or state_store.is_seen_any(candidates):
                             continue
 
                         if DataCleaner.is_expired(item):
-                            in_run_seen.add(opp_id)
-                            state_store.mark_seen([opp_id])
+                            in_run_seen.update(candidates)
+                            state_store.mark_seen(candidates)  # Burn expired tenders permanently
                             continue
 
                         highergov_link = DataCleaner.build_highergov_url(item)
                         if slack_service.post_tender(item, highergov_link, hg_client):
-                            in_run_seen.add(opp_id)
-                            state_store.mark_seen([opp_id])
+                            in_run_seen.update(candidates)
+                            state_store.mark_seen(candidates)  # Immediate, crash-safe persistence
                             collected_count += 1
                     except Exception as e:
                         logger.error(f"Item processing failed (skipping): {e}")

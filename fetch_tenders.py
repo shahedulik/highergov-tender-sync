@@ -1,8 +1,8 @@
 """
-HigherGov Tender to Slack Notifier (v10.4 - Fully Hardened / Error-Proof)
-Dedup: multi-alias identity + immediate persistence + WAL checkpoint per commit.
-Resilience: circuit breakers, Slack rate-limit retries, self-healing SQLite.
-Output: clean plain-text single-line format.
+HigherGov Tender to Slack Notifier (v10.5 - Channel-Memory Dedup Build)
+Dedup layers: raw/prefixed IDs -> url hash -> legacy hash -> fp -> tfp -> afp
+              -> SQLite history -> in-run set -> SLACK CHANNEL HISTORY (last resort).
+Resilience: circuit breakers, rate-limit retries, self-healing SQLite, checkpoint-per-commit.
 Author: Shahedul Islam
 """
 
@@ -16,7 +16,7 @@ import logging
 import sqlite3
 import hashlib
 from datetime import datetime, timezone
-from typing import Optional, List, Dict, Any, Generator, Callable
+from typing import Optional, List, Dict, Any, Generator, Callable, Set
 from urllib.parse import quote_plus
 
 import requests
@@ -25,8 +25,10 @@ from urllib3.util.retry import Retry
 from slack_sdk import WebClient
 from slack_sdk.errors import SlackApiError
 
+BUILD_TAG = "v10.5"
+
 # ==============================================================================
-# 1. CONFIGURATION (Crash-Safe Env Parsing + Validation)
+# 1. CONFIGURATION
 # ==============================================================================
 def _env_int(name: str, default: int) -> int:
     try:
@@ -69,7 +71,7 @@ class StateStore:
         os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
         try:
             self._connect_and_init()
-            self.count()  # probe query to detect corruption early
+            self.count()
         except sqlite3.DatabaseError:
             logger.warning("State DB corrupted; quarantining and rebuilding fresh.")
             try: self.conn.close()
@@ -116,7 +118,6 @@ class StateStore:
     def _insert(self, ids: List[str]):
         self.conn.executemany("INSERT OR IGNORE INTO seen_ids (id) VALUES (?)", [(i,) for i in ids])
         self.conn.commit()
-        # Force main DB file up-to-date so external backups/caches never lose commits
         try: self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
         except sqlite3.DatabaseError: pass
 
@@ -135,7 +136,7 @@ class StateStore:
             pass
 
 # ==============================================================================
-# 3. STRICT DATA CLEANING + MULTI-ALIAS IDENTITY
+# 3. DATA CLEANING + MULTI-ALIAS IDENTITY (v10.5: + afp layer)
 # ==============================================================================
 class DataCleaner:
     INVALID_VALUES = {
@@ -158,7 +159,6 @@ class DataCleaner:
 
     @staticmethod
     def display_text(s: Any) -> str:
-        """Strip HTML tags, unescape entities, collapse whitespace."""
         clean = re.sub(r'<[^>]+>', '', str(s or ''))
         clean = html.unescape(clean)
         return re.sub(r'\s+', ' ', clean).strip()
@@ -166,6 +166,20 @@ class DataCleaner:
     @staticmethod
     def normalize_text(s: Any) -> str:
         return re.sub(r'[^a-z0-9]+', '', html.unescape(str(s or '')).lower())
+
+    @staticmethod
+    def topic_variants(item: Dict[str, Any]) -> List[str]:
+        """Normalized topic keys used for Slack-channel-memory dedup."""
+        title = DataCleaner.display_text(item.get("title"))
+        agency = DataCleaner.clean_agency(item)
+        variants = []
+        if title:
+            nt = DataCleaner.normalize_text(title)
+            if len(nt) >= 30: variants.append(nt[:160])
+            if agency:
+                comb = DataCleaner.normalize_text(f"{agency} — {title}")
+                if len(comb) >= 30: variants.append(comb[:160])
+        return variants
 
     @staticmethod
     def get_candidate_ids(item: Dict[str, Any]) -> List[str]:
@@ -203,6 +217,9 @@ class DataCleaner:
 
         if len(norm_title) >= 30:
             add(f"tfp:{hashlib.md5(norm_title.encode('utf-8')).hexdigest()}")
+            agency_norm = DataCleaner.normalize_text(DataCleaner.clean_agency(item))
+            if agency_norm:
+                add(f"afp:{hashlib.md5((norm_title + agency_norm).encode('utf-8')).hexdigest()}")
 
         return candidates
 
@@ -419,7 +436,7 @@ class DataCleaner:
         return extras
 
 # ==============================================================================
-# 4. RESILIENT HTTP CLIENT (Circuit Breaker + Auth Detection)
+# 4. RESILIENT HTTP CLIENT
 # ==============================================================================
 class ResilientHttpClient:
     def __init__(self, timeout: int = 15, max_file_size_mb: int = 50):
@@ -480,7 +497,7 @@ class ResilientHttpClient:
             return None
 
 # ==============================================================================
-# 5. API & SLACK SERVICES (Rate-Limit Aware)
+# 5. API & SLACK SERVICES (v10.5: Channel-Memory Dedup)
 # ==============================================================================
 class HigherGovClient:
     FEDERAL_URL = "https://www.highergov.com/api-external/opportunity/"
@@ -543,8 +560,33 @@ class SlackService:
         self.max_docs = max_docs
         self.include_extras = include_extras
 
+    def recent_topic_set(self) -> Set[str]:
+        """LAST-RESORT MEMORY: reads already-posted topics straight from the channel."""
+        topics: Set[str] = set()
+        cursor = None
+        for _ in range(2):
+            try:
+                kwargs = {"channel": self.channel_id, "limit": 200}
+                if cursor: kwargs["cursor"] = cursor
+                res = self.client.conversations_history(**kwargs)
+                for msg in res.get("messages", []):
+                    txt = msg.get("text") or ""
+                    m = re.match(r'Topic\s*:\s*(.+?)(?:\s*\||$)', txt)
+                    if m:
+                        norm = DataCleaner.normalize_text(m.group(1))
+                        if len(norm) >= 30:
+                            topics.add(norm[:160])
+                cursor = (res.get("response_metadata") or {}).get("next_cursor")
+                if not cursor: break
+            except SlackApiError as e:
+                logger.warning(f"Channel history unavailable (add 'channels:history' scope for last-resort dedup): {e}")
+                break
+            except Exception as e:
+                logger.warning(f"Channel history read failed: {e}")
+                break
+        return topics
+
     def _call_with_retry(self, func: Callable, **kwargs):
-        """All Slack calls route here: honors 429 retry-after, backs off on 5xx."""
         for attempt in range(3):
             try:
                 return func(**kwargs)
@@ -611,7 +653,6 @@ class SlackService:
         if not parent_ts:
             return False
 
-        # Commit identity IMMEDIATELY after main post success (closes crash-during-upload window)
         if on_main_posted:
             try: on_main_posted()
             except Exception as e:
@@ -645,9 +686,10 @@ class SlackService:
         return True
 
 # ==============================================================================
-# 6. ORCHESTRATOR (Circuit Breakers, Diagnostics, Statistics)
+# 6. ORCHESTRATOR (Triple-Memory Dedup: DB + In-Run + Channel)
 # ==============================================================================
 def main():
+    logger.info(f"=== BUILD {BUILD_TAG} START ===")
     config = Config()
     if not config.HIGHERGOV_API_KEY or not config.SLACK_BOT_TOKEN or not config.SLACK_CHANNEL_ID:
         logger.error("Missing required environment variables: HIGHERGOV_API_KEY, SLACK_BOT_TOKEN, SLACK_CHANNEL_ID")
@@ -659,7 +701,7 @@ def main():
     http_client = None
     state_store = None
     collected_count = 0
-    stats = {"posted": 0, "duplicate_skipped": 0, "expired_skipped": 0, "unidentifiable": 0}
+    stats = {"posted": 0, "duplicate_skipped": 0, "slack_duplicate_skipped": 0, "expired_skipped": 0, "unidentifiable": 0}
 
     ENDPOINTS = [HigherGovClient.FEDERAL_URL, HigherGovClient.STATE_LOCAL_URL]
     abort_run = False
@@ -673,8 +715,10 @@ def main():
         known = state_store.count()
         logger.info(f"State loaded: {known} known aliases.")
         if known == 0:
-            logger.warning("State DB is EMPTY. If this is not your first run, your storage is ephemeral "
-                           "(e.g., GitHub Actions without the cache step) and duplicates WILL occur.")
+            logger.warning("State DB is EMPTY. If this is not your first run, your storage is ephemeral.")
+
+        slack_topics = slack_service.recent_topic_set()
+        logger.info(f"Channel memory loaded: {len(slack_topics)} recent topics.")
 
         in_run_seen = set()
         logger.info(f"Starting dual-jurisdiction fetch. Target: {config.MAX_TENDERS_PER_RUN} active tenders.")
@@ -697,9 +741,17 @@ def main():
                             stats["unidentifiable"] += 1
                             continue
 
+                        # Memory 1 + 2: in-run set and SQLite alias history
                         if any(c in in_run_seen for c in candidates) or state_store.is_seen_any(candidates):
                             stats["duplicate_skipped"] += 1
-                            logger.debug(f"Duplicate skipped: {candidates[0]}")
+                            continue
+
+                        # Memory 3: the Slack channel itself (survives total DB loss)
+                        variants = DataCleaner.topic_variants(item)
+                        if variants and any(v in slack_topics for v in variants):
+                            stats["slack_duplicate_skipped"] += 1
+                            in_run_seen.update(candidates)
+                            state_store.mark_seen(candidates)  # heal DB from channel memory
                             continue
 
                         if DataCleaner.is_expired(item):
@@ -717,10 +769,11 @@ def main():
                                 committed["done"] = True
 
                         if slack_service.post_tender(item, highergov_link, hg_client, on_main_posted=_commit):
-                            _commit()  # idempotent safety net
+                            _commit()
+                            slack_topics.update(variants)
                             collected_count += 1
                             stats["posted"] += 1
-                            logger.info(f"Posted tender ({len(candidates)} aliases registered): {str(item.get('title', ''))[:60]}")
+                            logger.info(f"Posted tender ({len(candidates)} aliases): {str(item.get('title', ''))[:60]}")
                     except Exception as e:
                         logger.error(f"Item processing failed (skipping): {e}")
                         continue

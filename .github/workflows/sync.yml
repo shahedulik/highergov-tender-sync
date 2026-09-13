@@ -1,7 +1,9 @@
 name: HigherGov Slack Sync
 
 on:
-  workflow_dispatch:      # Manual trigger only from GitHub Actions tab
+  workflow_dispatch:
+  schedule:
+    - cron: '0 */6 * * *'
 
 jobs:
   run-sync:
@@ -11,6 +13,8 @@ jobs:
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -18,7 +22,21 @@ jobs:
           python-version: '3.x'
 
       - name: Install Dependencies
-        run: pip install requests slack_sdk
+        run: pip install requests slack_sdk urllib3
+
+      - name: Run Migration Once
+        run: |
+          if [ -f migrate_legacy.py ]; then
+            python migrate_legacy.py
+            git config --local user.email "github-actions[bot]@users.noreply.github.com"
+            git config --local user.name "github-actions[bot]"
+            git add seen_ids.db
+            git diff --quiet && git diff --staged --quiet || (git commit -m "Migrate legacy hashes to SQLite" && git push)
+            rm migrate_legacy.py
+            git add -u
+            git commit -m "Remove migration script" || true
+            git push || true
+          fi
 
       - name: Execute Script
         env:
@@ -31,6 +49,6 @@ jobs:
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
-          touch seen_ids.txt
-          git add seen_ids.txt
+          touch seen_ids.txt seen_ids.db
+          git add seen_ids.txt seen_ids.db
           git diff --quiet && git diff --staged --quiet || (git commit -m "Update seen tender list" && git push)

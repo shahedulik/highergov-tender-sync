@@ -1,9 +1,7 @@
 name: HigherGov Slack Sync
 
 on:
-  workflow_dispatch:
-  schedule:
-    - cron: '0 */6 * * *'
+  workflow_dispatch:   # MANUAL TRIGGER ONLY - no automatic runs ever
 
 jobs:
   run-sync:

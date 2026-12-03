@@ -1,5 +1,10 @@
 """
-HigherGov Tender to Slack Notifier (v11.1 - tuned)
+HigherGov Tender to Slack Notifier (v11.1 - Final Production Build)
+Gates: tech NAICS -> exclusion(title+set-aside) -> scope(title+body) ->
+       60-day window -> state-validated geo -> budget -> score -> 80/20 quota.
+Safety: self-healing SQLite, immediate commits, channel-memory dedup,
+        circuit breakers, rate-limit retries, expired-key Slack alarm.
+Author: Shahedul Islam
 """
 
 import os
@@ -11,7 +16,7 @@ import html
 import logging
 import sqlite3
 import hashlib
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any, Generator, Callable, Set, Tuple
 from urllib.parse import quote_plus
 
@@ -21,7 +26,7 @@ from urllib3.util.retry import Retry
 from slack_sdk import WebClient
 from slack_sdk.errors import SlackApiError
 
-BUILD_TAG = "v11.1-tuned"
+BUILD_TAG = "v11.1-final"
 
 # ==============================================================================
 # 1. CONFIGURATION + BUSINESS PROFILE
@@ -40,32 +45,28 @@ class Config:
     SLACK_BOT_TOKEN: str = os.getenv("SLACK_BOT_TOKEN", "").strip()
     SLACK_CHANNEL_ID: str = os.getenv("SLACK_CHANNEL_ID", "").strip()
     SENDER_NAME: str = os.getenv("SENDER_NAME", "Shahedul Islam")
+    GITHUB_REPO_URL: str = os.getenv("GITHUB_REPO_URL", "").strip().rstrip("/")
 
     MAX_TENDERS_PER_RUN: int = _env_int("MAX_TENDERS_PER_RUN", 10)
-    
-    # OPTIMIZED TECH NAICS WHITELIST (Upskill Consultancy NYC capabilities)
-    # Focus: IT services, software development, consulting, training, digital marketing
     NAICS_CODES: List[str] = [c.strip() for c in os.getenv("NAICS_CODES",
-        "541511,541512,541513,541519,541611,541613,541618,541690,541990,541910,518210,513210,511210,611430,611710,541370,541820,541890"
+        "541511,541512,541513,541519,518210,513210,511210,541611,541613,541820,541890,541910,541370,611430,611710,541990,541690,541618"
     ).split(",") if c.strip()]
 
     STATE_DB_PATH: str = os.getenv("STATE_DB_PATH", "seen_ids.db")
     REQUEST_TIMEOUT: int = _env_int("REQUEST_TIMEOUT", 15)
     MAX_FILE_SIZE_MB: int = _env_int("MAX_FILE_SIZE_MB", 50)
-    MAX_PAGES_TO_FETCH: int = _env_int("MAX_PAGES_TO_FETCH", 5)
+    MAX_PAGES_TO_FETCH: int = _env_int("MAX_PAGES_TO_FETCH", 10)
     MAX_DOCS_PER_TENDER: int = _env_int("MAX_DOCS_PER_TENDER", 10)
+    MAX_CONSECUTIVE_DUPS: int = _env_int("MAX_CONSECUTIVE_DUPS", 20)
     INCLUDE_EXTRA_FIELDS: bool = _env_bool("INCLUDE_EXTRA_FIELDS", True)
 
     MIN_BUDGET: int = _env_int("MIN_BUDGET", 50000)
     MAX_BUDGET: int = _env_int("MAX_BUDGET", 800000)
-    MIN_RELEVANCE_SCORE: int = _env_int("MIN_RELEVANCE_SCORE", 1)
-    FEDERAL_MIN_SCORE: int = _env_int("FEDERAL_MIN_SCORE", 3)
-    STATE_LOCAL_RATIO: float = 0.8  # 80% state/local, 20% federal
-    
-    # 60-day deadline window (reject if > 60 days out)
-    MAX_DAYS_UNTIL_DEADLINE: int = _env_int("MAX_DAYS_UNTIL_DEADLINE", 90)
+    MIN_RELEVANCE_SCORE: int = _env_int("MIN_RELEVANCE_SCORE", 2)
+    FEDERAL_MIN_SCORE: int = _env_int("FEDERAL_MIN_SCORE", 4)
+    STATE_LOCAL_RATIO: float = 0.8
+    MAX_DAYS_UNTIL_DEADLINE: int = _env_int("MAX_DAYS_UNTIL_DEADLINE", 60)
 
-    # Scope gate: work must be tech/digital. Short tokens use word boundaries.
     SCOPE_SHORT: List[str] = ["ai", "app", "apps", "gis", "api", "erp", "crm", "sap", "aws", "it", "iot", "lms", "voip", "saas", "seo"]
     SCOPE_PHRASES: List[str] = [
         "software", "application", "platform", "portal", "website", "web-based", "web site",
@@ -78,39 +79,30 @@ class Config:
         "teleconference", "appointment", "scheduling", "reminder", "dispatch", "chatbot",
         "learning management", "e-learning", "online training", "training platform",
         "online library", "digital library", "permitting system", "case management",
-        "records management", "document management", "workflow", "smart city", "ai-enabled",
-        "ai enabled", "marketing automation", "digital marketing", "social media",
-        "coaching", "workshop", "parent engagement", "curriculum", "email campaign",
-        "marketing", "advertising", "branding", "public relations", "communications",
-        "outreach", "consulting", "professional development", "executive training",
-        "leadership development", "educational services", "instructional design",
-        "elearning", "course development", "mobile", "gis-based", "it services",
-        "it support", "it infrastructure", "web development", "app development",
-        "software development", "custom software", "system implementation",
-        "system integration", "technology consulting",
-        "computer", "computers", "technology", "technologies", "hardware",
-        "internet", "intranet", "system", "systems", "upgrade", "migration",
-        "implementation", "training", "professional services", "consultant",
-        "consulting services", "support services", "technical services", "services",
+        "records management", "document management", "workflow", "smart city",
+        "ai-enabled", "ai enabled", "marketing automation", "digital marketing",
+        "social media", "coaching", "workshop", "parent engagement", "curriculum",
+        "email campaign", "marketing", "advertising", "branding", "public relations",
+        "communications", "outreach", "consulting", "professional development",
+        "executive training", "leadership development", "educational services",
+        "instructional design", "elearning", "course development", "mobile", "gis-based",
+        "it services", "it support", "it infrastructure", "web development",
+        "app development", "software development", "custom software",
+        "system implementation", "system integration", "technology consulting",
     ]
-    
-    # Exclusion gate: physical goods, non-tech services, WOSB never pass.
     EXCLUDE_PHRASES: List[str] = [
         "food", "snack", "meal", "nutrition", "concession", "restaurant", "catering",
         "cafeteria", "grocery", "beverage", "milk", "bread", "produce", "farm-to-table",
         "salt", "de-icing", "bus", "buses", "vehicle", "auction", "surplus", "supplies",
-        "textbook", "furniture", "uniform", "apparel", "construction", "renovation",
+        "paper", "textbook", "furniture", "uniform", "apparel", "construction", "renovation",
         "roofing", "paving", "asphalt", "hvac", "plumbing", "janitorial", "custodial",
         "cleaning", "landscaping", "mowing", "snow removal", "security guard", "guarding",
-        "hauling", "waste", "recycling", "signage", "gifted", "reading diagnostic",
+        "hauling", "waste", "recycling", "signage", "pool", "gifted", "reading diagnostic",
         "instructional space", "temporary space", "modular building", "portable classroom",
         "refreshment", "transportation services", "printing services",
-        # WOSB and set-aside exclusions
         "wosb", "women-owned", "women owned", "women's small business",
-        "hbcu", "historically black", "tribal college",
     ]
 
-    # City -> state map (prevents false positives)
     CITY_STATE: Dict[str, str] = {}
     _NY = ["Jackson Heights", "Elmhurst", "Woodside", "East Elmhurst", "Corona", "Sunnyside",
            "Rego Park", "Maspeth", "Astoria", "Flushing", "Forest Hills", "Ridgewood",
@@ -148,45 +140,43 @@ logging.basicConfig(level=logging.INFO,
 logger = logging.getLogger(__name__)
 
 # ==============================================================================
-# 2. RELEVANCE + SCOPE ENGINE
+# 2. RELEVANCE + SCOPE ENGINE (precompiled regexes = fast)
 # ==============================================================================
 class RelevanceScorer:
     _SCOPE_SHORT_RE = re.compile(r'\b(' + '|'.join(Config.SCOPE_SHORT) + r')\b', re.I)
-    _STATE_RE = {"ny": "NY", "new york": "NY", "nj": "NJ", "new jersey": "NJ", "pa": "PA", "pennsylvania": "PA"}
-
-    @staticmethod
-    def scope_text(item: Dict[str, Any]) -> str:
-        title = DataCleaner.display_text(item.get("title"))
-        body = DataCleaner.display_text(item.get("description") or item.get("synopsis") or item.get("summary") or "")
-        return f"{title} {body}".lower()
+    _SCOPE_PHRASE_RE = re.compile(r'(?:' + '|'.join(re.escape(p) for p in Config.SCOPE_PHRASES) + r')', re.I)
+    _EXCLUDE_RE = re.compile(r'\b(?:' + '|'.join(re.escape(p) for p in Config.EXCLUDE_PHRASES) + r')\b', re.I)
+    _STATE_TOKEN_RE = re.compile(r'\b(?:new york|new jersey|pennsylvania|ny|nj|pa)\b', re.I)
+    _STATE_MAP = {"new york": "NY", "ny": "NY", "new jersey": "NJ", "nj": "NJ", "pennsylvania": "PA", "pa": "PA"}
+    _CITY_RE: Dict[str, re.Pattern] = {}
+    for _st in ("NY", "NJ", "PA"):
+        _cities = sorted([c for c, s in Config.CITY_STATE.items() if s == _st], key=len, reverse=True)
+        _CITY_RE[_st] = re.compile(r'\b(?:' + '|'.join(re.escape(c.lower()) for c in _cities) + r')\b')
 
     @staticmethod
     def scope_gate(item: Dict[str, Any]) -> Tuple[bool, Optional[str], Optional[str]]:
-        """Returns (passes, matched_scope_keyword, exclusion_hit)."""
-        text = RelevanceScorer.scope_text(item)
-        
-        # Check exclusions first (including WOSB)
-        for ex in Config.EXCLUDE_PHRASES:
-            if re.search(rf'\b{re.escape(ex)}\b', text):
-                return False, None, ex
-        
-        # Check for scope match
-        m = RelevanceScorer._SCOPE_SHORT_RE.search(text)
+        """Exclusions checked on TITLE + SET-ASIDE only (prevents body false-positives).
+        Scope keywords checked on TITLE + BODY."""
+        title = DataCleaner.display_text(item.get("title")).lower()
+        sa = str(item.get("set_aside") or item.get("type_of_set_aside") or "").lower()
+        m = RelevanceScorer._EXCLUDE_RE.search(title) or RelevanceScorer._EXCLUDE_RE.search(sa)
         if m:
-            return True, m.group(0).upper(), None
-        for ph in Config.SCOPE_PHRASES:
-            if ph in text:
-                return True, ph, None
+            return False, None, m.group(0).lower()
+        body = DataCleaner.display_text(item.get("description") or item.get("synopsis") or item.get("summary") or "").lower()
+        text = f"{title} {body}"
+        ms = RelevanceScorer._SCOPE_SHORT_RE.search(text)
+        if ms:
+            return True, ms.group(0).upper(), None
+        mp = RelevanceScorer._SCOPE_PHRASE_RE.search(text)
+        if mp:
+            return True, mp.group(0), None
         return False, None, None
 
     @staticmethod
     def location_state(loc: Optional[str]) -> Optional[str]:
         if not loc: return None
-        l = loc.lower()
-        for token, st in RelevanceScorer._STATE_RE.items():
-            if re.search(rf'\b{re.escape(token)}\b', l):
-                return st
-        return None
+        m = RelevanceScorer._STATE_TOKEN_RE.search(loc)
+        return RelevanceScorer._STATE_MAP[m.group(0).lower()] if m else None
 
     @staticmethod
     def _parse_num(v: Any) -> Optional[float]:
@@ -216,53 +206,39 @@ class RelevanceScorer:
 
     @staticmethod
     def is_within_deadline_window(item: Dict[str, Any]) -> bool:
-        """Check if deadline is within MAX_DAYS_UNTIL_DEADLINE from now."""
-        raw_date = item.get("response_deadline") or item.get("due_date") or item.get("deadline_date") or item.get("close_date")
-        if not raw_date:
-            return True  # If no date, don't filter out
-        
-        dt = DataCleaner.parse_date(raw_date)
-        if not dt:
-            return True
-        
-        now = datetime.now(timezone.utc)
-        days_until = (dt - now).days
-        
-        # Reject if deadline is more than MAX_DAYS_UNTIL_DEADLINE days away
-        return days_until <= Config.MAX_DAYS_UNTIL_DEADLINE
+        raw = item.get("response_deadline") or item.get("due_date") or item.get("deadline_date") or item.get("close_date")
+        if not raw: return True
+        dt = DataCleaner.parse_date(raw)
+        if not dt: return True
+        return (dt - datetime.now(timezone.utc)).days <= Config.MAX_DAYS_UNTIL_DEADLINE
 
     @staticmethod
     def calculate_score(item: Dict[str, Any]) -> Tuple[int, List[str], bool]:
         score, reasons, hard_reject = 0, [], False
-
         in_range, budget_val = RelevanceScorer.budget_match(item)
         if budget_val is not None:
             if in_range:
                 score += 2; reasons.append(f"Budget ${budget_val:,.0f} in range")
             else:
                 hard_reject = True; reasons.append(f"Budget ${budget_val:,.0f} out of range")
-
         loc = DataCleaner.clean_location(item)
         st = RelevanceScorer.location_state(loc)
         if st in ("NY", "NJ", "PA"):
-            ll = (loc or "").lower()
-            for city, cstate in Config.CITY_STATE.items():
-                if cstate == st and re.search(rf'\b{re.escape(city.lower())}\b', ll):
-                    score += 2; reasons.append(f"Priority city: {city}"); break
+            m = RelevanceScorer._CITY_RE[st].search((loc or "").lower())
+            if m:
+                score += 2; reasons.append(f"Priority city: {m.group(0).title()}")
             else:
                 score += 1; reasons.append("NY/NJ/PA region")
-
         agency = DataCleaner.clean_agency(item)
         if agency:
             al = agency.lower()
             for pa in Config.PRIORITY_AGENCIES:
                 if pa.lower() in al:
                     score += 1; reasons.append(f"Agency: {pa}"); break
-
         return score, reasons, hard_reject
 
 # ==============================================================================
-# 3. STATE MANAGEMENT
+# 3. STATE MANAGEMENT (self-healing SQLite)
 # ==============================================================================
 class StateStore:
     def __init__(self, db_path: str):
@@ -335,6 +311,9 @@ class DataCleaner:
     INVALID_VALUES = {"none", "n/a", "null", "", "not provided", "not disclosed", "not specified",
                       "unknown", "solicitation", "rfp", "ifb", "rfq", "notice", "tbd", "tba",
                       "to be determined", "to be announced"}
+    GENERIC_SUMMARY = ["this is a solicitation", "see attached", "refer to attached",
+                       "the contractor shall", "the vendor shall", "submit your proposal",
+                       "proposals are invited", "this rfp seeks"]
     DATE_FORMATS = ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d", "%m/%d/%Y", "%m/%d/%Y %H:%M", "%d-%b-%Y")
     BASE_URL = "https://www.highergov.com/contract-opportunity/"
 
@@ -533,48 +512,22 @@ class DataCleaner:
 
     @staticmethod
     def clean_summary(item: Dict[str, Any]) -> Optional[str]:
-        """Extract detailed, informative summary from multiple fields."""
+        """Detailed, informative summary (up to 1200 chars). Generic-phrase rejection
+        applies ONLY to short texts so long real descriptions are never dropped."""
         title = DataCleaner.display_text(item.get("title")).lower()
-        
-        # Priority order for summary sources
-        candidates = [
-            item.get("description"),
-            item.get("synopsis"),
-            item.get("summary"),
-            item.get("scope"),
-            item.get("background"),
-            item.get("overview"),
-        ]
-        
-        best_summary = None
-        max_length = 0
-        
-        for raw in candidates:
+        best, best_len = None, 0
+        for raw in [item.get("description"), item.get("synopsis"), item.get("summary"),
+                    item.get("scope"), item.get("background"), item.get("overview")]:
             if not DataCleaner.is_valid(raw): continue
-            
-            # Clean the text
             t = DataCleaner.display_text(raw)
-            
-            # Skip if too short or matches title
             if len(t) < 50: continue
             lt = t.lower()
             if lt in DataCleaner.INVALID_VALUES or lt == title: continue
-            
-            # Skip generic solicitation text
-            skip_phrases = [
-                "this is a solicitation", "see attached", "refer to attached",
-                "the contractor shall", "the vendor shall", "the selected vendor",
-                "submit your proposal", "proposals are invited", "this rfp seeks"
-            ]
-            if any(p in lt for p in skip_phrases): continue
-            
-            # Prefer longer, more detailed summaries
-            if len(t) > max_length:
-                max_length = len(t)
-                # Cap at 1200 characters for detailed but readable summary
-                best_summary = t[:1200].rsplit(' ', 1)[0] + "..." if len(t) > 1200 else t
-        
-        return best_summary
+            if len(t) < 150 and any(p in lt for p in DataCleaner.GENERIC_SUMMARY): continue
+            if len(t) > best_len:
+                best_len = len(t)
+                best = t[:1200].rsplit(' ', 1)[0] + "..." if len(t) > 1200 else t
+        return best
 
     @staticmethod
     def clean_solicitation_id(item: Dict[str, Any]) -> Optional[str]:
@@ -618,7 +571,7 @@ class DataCleaner:
         return ex
 
 # ==============================================================================
-# 5. HTTP CLIENT
+# 5. HTTP CLIENT (circuit breakers)
 # ==============================================================================
 class ResilientHttpClient:
     def __init__(self, timeout: int = 15, max_file_size_mb: int = 50):
@@ -696,7 +649,7 @@ class HigherGovClient:
         page = 1
         while page <= max_pages and not self.http_client.unhealthy():
             d = self.http_client.get_json(endpoint, {"api_key": self.api_key, "naics_code": naics,
-                                                    "page_number": str(page), "is_active": "true"})
+                                                     "page_number": str(page), "is_active": "true"})
             res = self._extract_results(d)
             if not res: break
             for it in res:
@@ -707,7 +660,7 @@ class HigherGovClient:
         oid = item.get("opportunity_id") or item.get("key") or item.get("solicitation_number")
         if oid:
             d = self._extract_results(self.http_client.get_json("https://www.highergov.com/api-external/document/",
-                                      {"api_key": self.api_key, "opportunity_id": oid}))
+                                                                {"api_key": self.api_key, "opportunity_id": oid}))
             if d: return d
         dp = item.get("document_path")
         if isinstance(dp, str) and dp.strip():
@@ -797,19 +750,32 @@ class SlackService:
         nt = str(nt).upper() if DataCleaner.is_valid(nt) else None
         extras = DataCleaner.get_enrichment_data(item)
 
-        parts = [f"Topic : {agency} — {display_title}" if agency else f"Topic : {display_title}"]
-        if summary: parts.append(f"Summary : {summary}")
-        if location: parts.append(f"Location : {location}")
-        if contact: parts.append(f"Contact: {contact}")
-        if est: parts.append(f"AI Estimated Budget : {est}")
-        if due: parts.append(f"Due Date : {due}")
+        topic_part = f"Topic : {agency} — {display_title}" if agency else f"Topic : {display_title}"
+        tail = []
+        if location: tail.append(f"Location : {location}")
+        if contact: tail.append(f"Contact: {contact}")
+        if est: tail.append(f"AI Estimated Budget : {est}")
+        if due: tail.append(f"Due Date : {due}")
         if self.include_extras:
-            if sol: parts.append(f"Solicitation ID : {sol}")
-            if nt: parts.append(f"Type : {nt}")
-            if "Set-Aside" in extras: parts.append(f"Set-Aside : {extras['Set-Aside']}")
-            if "Category" in extras: parts.append(f"Category : {extras['Category']}")
+            if sol: tail.append(f"Solicitation ID : {sol}")
+            if nt: tail.append(f"Type : {nt}")
+            if "Set-Aside" in extras: tail.append(f"Set-Aside : {extras['Set-Aside']}")
+            if "Category" in extras: tail.append(f"Category : {extras['Category']}")
         if relevance_reasons:
-            parts.append(f"Match : {'; '.join(relevance_reasons[:3])}")
+            tail.append(f"Match : {'; '.join(relevance_reasons[:3])}")
+
+        # Fit summary into Slack's 4000-char limit without dropping other fields
+        if summary:
+            overhead = len(topic_part) + sum(len(p) + 3 for p in tail) + 3 + len("Summary : ")
+            room = 3940 - overhead
+            if room < 150:
+                summary = None
+            elif len(summary) > room:
+                summary = summary[:room - 4].rsplit(' ', 1)[0] + "..."
+
+        parts = [topic_part]
+        if summary: parts.append(f"Summary : {summary}")
+        parts.extend(tail)
         text = " | ".join(parts)
         if len(text) > 3950: text = text[:3947] + "..."
 
@@ -841,7 +807,7 @@ class SlackService:
         return True
 
 # ==============================================================================
-# 7. ORCHESTRATOR (80/20 QUOTA + SCOPE GATES + 60-DAY WINDOW)
+# 7. ORCHESTRATOR (quota + gates + early-stop + expired-key alarm)
 # ==============================================================================
 def main():
     logger.info(f"=== BUILD {BUILD_TAG} START ===")
@@ -857,7 +823,7 @@ def main():
     sl_cap = max(1, round(n * config.STATE_LOCAL_RATIO))
     fed_cap = max(0, n - sl_cap)
     logger.info(f"Quota: State/Local={sl_cap}, Federal={fed_cap} (federal needs score>={config.FEDERAL_MIN_SCORE})")
-    logger.info(f"Deadline window: Max {config.MAX_DAYS_UNTIL_DEADLINE} days until deadline")
+    logger.info(f"Deadline window: max {config.MAX_DAYS_UNTIL_DEADLINE} days; budget ${config.MIN_BUDGET:,}-${config.MAX_BUDGET:,}")
 
     http_client = state_store = None
     collected = 0
@@ -889,8 +855,9 @@ def main():
                 if abort or collected >= n: break
                 cap = sl_cap if source == "State/Local" else fed_cap
                 if cap == 0: continue
+                consec_dup = 0
                 for item in hg.stream_opportunities(naics, endpoint, config.MAX_PAGES_TO_FETCH):
-                    if collected >= n or posted[source] >= cap: break
+                    if collected >= n or posted[source] >= cap or abort: break
                     if http_client.unhealthy():
                         logger.critical("Stopping: HigherGov unreachable or auth failed.")
                         abort = True
@@ -902,7 +869,12 @@ def main():
                             continue
                         if any(c in in_run for c in cands) or state_store.is_seen_any(cands):
                             stats["duplicate_skipped"] += 1
+                            consec_dup += 1
+                            if consec_dup >= config.MAX_CONSECUTIVE_DUPS:
+                                logger.info(f"Deep history reached for {source}/{naics}; stopping pagination early.")
+                                break
                             continue
+                        consec_dup = 0
                         variants = DataCleaner.topic_variants(item)
                         if variants and any(v in slack_topics for v in variants):
                             stats["slack_duplicate_skipped"] += 1
@@ -912,25 +884,19 @@ def main():
                             in_run.update(cands); state_store.mark_seen(cands)
                             stats["expired_skipped"] += 1
                             continue
-
-                        # 60-day deadline window check
                         if not RelevanceScorer.is_within_deadline_window(item):
                             stats["deadline_too_far"] += 1
                             in_run.update(cands); state_store.mark_seen(cands)
                             continue
-
-                        # SCOPE GATES (WOSB excluded, tech-focused)
                         passes, kw, ex = RelevanceScorer.scope_gate(item)
                         if ex:
                             stats["out_of_scope"] += 1
                             in_run.update(cands); state_store.mark_seen(cands)
-                            logger.debug(f"Excluded ({ex}): {str(item.get('title',''))[:60]}")
                             continue
                         if not passes:
                             stats["no_tech_scope"] += 1
                             in_run.update(cands); state_store.mark_seen(cands)
                             continue
-
                         score, reasons, hard_reject = RelevanceScorer.calculate_score(item)
                         if hard_reject:
                             stats["out_of_budget"] += 1
@@ -940,9 +906,6 @@ def main():
                             in_run.update(cands); state_store.mark_seen(cands)
                             continue
                         if score < config.MIN_RELEVANCE_SCORE:
-                            stats["low_relevance_skipped"] += 1
-                            continue
-                        if source == "State/Local" and not any(("region" in r) or ("Priority city" in r) for r in reasons):
                             stats["low_relevance_skipped"] += 1
                             continue
 
@@ -966,6 +929,16 @@ def main():
 
         logger.info(f"✅ Run complete. Stats: {stats}")
         logger.info(f"Source split: State/Local={posted['State/Local']}, Federal={posted['Federal']}")
+
+        # 🚨 EXPIRED-KEY ALARM (14-day rotation safety net)
+        if http_client.auth_failed:
+            link = f"{config.GITHUB_REPO_URL}/settings/secrets/actions/HIGHERGOV_API_KEY" if config.GITHUB_REPO_URL \
+                else "GitHub repo → Settings → Secrets and variables → Actions → HIGHERGOV_API_KEY"
+            alert = (f"🚨 CRITICAL: HigherGov API key EXPIRED or INVALID — collection stopped.\n"
+                     f"Fix in 15 seconds:\n1) Get your new key from HigherGov\n"
+                     f"2) Update it here: {link}\n3) Re-run this workflow.")
+            slack._safe_message(alert)
+            logger.critical("Expired-key alert posted to Slack.")
     except Exception as e:
         logger.critical(f"Fatal run error: {e}")
     finally:

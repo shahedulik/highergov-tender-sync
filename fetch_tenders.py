@@ -448,12 +448,23 @@ class ResilientHttpClient:
         return self.auth_failed or self.consecutive_failures >= 5
 
     def get_json(self, url: str, params: Dict[str, Any] = None) -> Dict[str, Any]:
-        try:
-            r = self.session.get(url, params=params, timeout=self.timeout)
-            if r.status_code in (401, 403):
-                self.auth_failed = True
-                logger.critical(f"HigherGov auth rejected ({r.status_code}). Check HIGHERGOV_API_KEY.")
-                return {}
+    try:
+        r = self.session.get(url, params=params, timeout=self.timeout)
+        if r.status_code in (401, 403):
+            self.auth_failed = True
+            error_msg = f"🚨 **API KEY FAILED** ({r.status_code}): HigherGov rejected authentication. Update HIGHERGOV_API_KEY in GitHub Secrets immediately."
+            logger.critical(error_msg)
+            # Try to post alert to Slack if we have a client
+            if hasattr(self, '_slack_client') and hasattr(self, '_slack_channel'):
+                try:
+                    self._slack_client.chat_postMessage(
+                        channel=self._slack_channel,
+                        text=error_msg,
+                        username="Tender Bot Alert"
+                    )
+                except:
+                    pass
+            return {}
             r.raise_for_status()
             d = r.json()
             self.consecutive_failures = 0

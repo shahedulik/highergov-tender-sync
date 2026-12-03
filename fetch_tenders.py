@@ -1,5 +1,5 @@
 """
-HigherGov Tender to Slack Notifier (v11.0 - Production Hardened)
+HigherGov Tender to Slack Notifier (v11.1 - tuned)
 Architecture: Precision Scope Gates, 80/20 State/Federal Quota, 60-Day Window,
               Enhanced Summary Intelligence, Zero-Disk I/O, Crash-Safe State.
 Author: Shahedul Islam
@@ -24,7 +24,7 @@ from urllib3.util.retry import Retry
 from slack_sdk import WebClient
 from slack_sdk.errors import SlackApiError
 
-BUILD_TAG = "v11.0-production"
+BUILD_TAG = "v11.1-tuned"
 
 # ==============================================================================
 # 1. CONFIGURATION + BUSINESS PROFILE

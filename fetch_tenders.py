@@ -945,6 +945,9 @@ def main():
                         if score < config.MIN_RELEVANCE_SCORE:
                             stats["low_relevance_skipped"] += 1
                             continue
+                        if source == "State/Local" and not any(("region" in r) or ("Priority city" in r) for r in reasons):
+                            stats["low_relevance_skipped"] += 1
+                            continue
 
                         reasons = [f"Scope: {kw}"] + reasons
                         link = DataCleaner.build_highergov_url(item)

@@ -148,10 +148,14 @@ class RelevanceScorer:
     _EXCLUDE_RE = re.compile(r'\b(?:' + '|'.join(re.escape(p) for p in Config.EXCLUDE_PHRASES) + r')\b', re.I)
     _STATE_TOKEN_RE = re.compile(r'\b(?:new york|new jersey|pennsylvania|ny|nj|pa)\b', re.I)
     _STATE_MAP = {"new york": "NY", "ny": "NY", "new jersey": "NJ", "nj": "NJ", "pennsylvania": "PA", "pa": "PA"}
-    _CITY_RE: Dict[str, re.Pattern] = {}
+        _CITY_RE: Dict[str, re.Pattern] = {}
     for _st in ("NY", "NJ", "PA"):
-        _cities = sorted([c for c, s in Config.CITY_STATE.items() if s == _st], key=len, reverse=True)
-        _CITY_RE[_st] = re.compile(r'\b(?:' + '|'.join(re.escape(c.lower()) for c in _cities) + r')\b')
+        _cities = []
+        for _city, _state in Config.CITY_STATE.items():
+            if _state == _st:
+                _cities.append(_city)
+        _cities.sort(key=len, reverse=True)
+        _CITY_RE[_st] = re.compile(r'\b(?:' + '|'.join(re.escape(_c.lower()) for _c in _cities) + r')\b')
 
     @staticmethod
     def scope_gate(item: Dict[str, Any]) -> Tuple[bool, Optional[str], Optional[str]]:

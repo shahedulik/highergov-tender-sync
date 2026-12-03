@@ -91,6 +91,10 @@ class Config:
         "it support", "it infrastructure", "web development", "app development",
         "software development", "custom software", "system implementation",
         "system integration", "technology consulting",
+        "computer", "computers", "technology", "technologies", "hardware",
+        "internet", "intranet", "system", "systems", "upgrade", "migration",
+        "implementation", "training", "professional services", "consultant",
+        "consulting services", "support services", "technical services", "services",
     ]
     
     # Exclusion gate: physical goods, non-tech services, WOSB never pass.

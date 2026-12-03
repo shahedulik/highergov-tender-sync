@@ -1,8 +1,5 @@
 """
 HigherGov Tender to Slack Notifier (v11.1 - tuned)
-Architecture: Precision Scope Gates, 80/20 State/Federal Quota, 60-Day Window,
-              Enhanced Summary Intelligence, Zero-Disk I/O, Crash-Safe State.
-Author: Shahedul Islam
 """
 
 import os

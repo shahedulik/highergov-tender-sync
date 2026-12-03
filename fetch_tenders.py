@@ -17,7 +17,7 @@ from urllib3.util.retry import Retry
 from slack_sdk import WebClient
 from slack_sdk.errors import SlackApiError
 
-BUILD_TAG = "v11.0-deep-pagination"
+BUILD_TAG = "v10.4-deep-pagination"
 
 # ==============================================================================
 # 1. CONFIGURATION
@@ -43,7 +43,7 @@ class Config:
     STATE_DB_PATH: str = os.getenv("STATE_DB_PATH", "seen_ids.db")
     REQUEST_TIMEOUT: int = _env_int("REQUEST_TIMEOUT", 15)
     MAX_FILE_SIZE_MB: int = _env_int("MAX_FILE_SIZE_MB", 50)
-    MAX_PAGES_TO_FETCH: int = _env_int("MAX_PAGES_TO_FETCH", 10)  # Scans up to 10 pages deep
+    MAX_PAGES_TO_FETCH: int = _env_int("MAX_PAGES_TO_FETCH", 30)  # Increased from 5 to 30
     MAX_DOCS_PER_TENDER: int = _env_int("MAX_DOCS_PER_TENDER", 10)
     INCLUDE_EXTRA_FIELDS: bool = _env_bool("INCLUDE_EXTRA_FIELDS", True)
 
@@ -53,6 +53,10 @@ class Config:
     FEDERAL_MIN_SCORE: int = _env_int("FEDERAL_MIN_SCORE", 4)
     STATE_LOCAL_RATIO: float = 0.8
     MAX_DAYS_UNTIL_DEADLINE: int = _env_int("MAX_DAYS_UNTIL_DEADLINE", 60)
+
+    # Smart skip thresholds
+    MAX_CONSECUTIVE_DUPLICATES: int = _env_int("MAX_CONSECUTIVE_DUPLICATES", 15)
+    MAX_CONSECUTIVE_REJECTIONS: int = _env_int("MAX_CONSECUTIVE_REJECTIONS", 25)
 
     SCOPE_PHRASES: List[str] = [
         "ai", "artificial intelligence", "machine learning", "data science", "analytics",
@@ -483,7 +487,7 @@ class ResilientHttpClient:
             return None
 
 # ==============================================================================
-# 5. API + SLACK (WITH DEEP PAGINATION)
+# 5. API + SLACK
 # ==============================================================================
 class HigherGovClient:
     FEDERAL_URL = "https://www.highergov.com/api-external/opportunity/"
@@ -504,10 +508,11 @@ class HigherGovClient:
         """Generator that walks through pages 1, 2, 3... until max_pages or no more results."""
         page = 1
         while page <= max_pages and not self.http_client.unhealthy():
+            logger.info(f"Scanning page {page}/{max_pages} for NAICS {naics}")
             d = self.http_client.get_json(endpoint, {
                 "api_key": self.api_key,
                 "naics_code": naics,
-                "page_number": str(page),  # <-- NOW ITERATES THROUGH PAGES
+                "page_number": str(page),
                 "is_active": "true"
             })
             res = self._extract_results(d)
@@ -670,7 +675,7 @@ class SlackService:
         return True
 
 # ==============================================================================
-# 6. ORCHESTRATOR
+# 6. ORCHESTRATOR (with Smart Skip)
 # ==============================================================================
 class RelevanceScorer:
     _SCOPE_RE = re.compile(r'\b(?:' + '|'.join(re.escape(p) for p in Config.SCOPE_PHRASES) + r')\b', re.I)
@@ -803,7 +808,11 @@ def main():
                 if abort or collected >= n: break
                 cap = sl_cap if source == "State/Local" else fed_cap
                 if cap == 0: continue
+                
+                # Smart skip counters for this NAICS/endpoint combo
                 consec_dup = 0
+                consec_reject = 0
+                
                 logger.info(f"Scanning {source} NAICS {naics} (up to {config.MAX_PAGES_TO_FETCH} pages)")
                 
                 for item in hg.stream_opportunities(naics, endpoint, config.MAX_PAGES_TO_FETCH):
@@ -818,14 +827,18 @@ def main():
                         if not cands:
                             stats["unidentifiable"] += 1
                             continue
+                        
                         if any(c in in_run for c in cands) or state_store.is_seen_any(cands):
                             stats["duplicate_skipped"] += 1
                             consec_dup += 1
-                            if consec_dup >= 20:
-                                logger.info(f"20 consecutive duplicates; page likely exhausted, stopping early.")
-                                break
+                            consec_reject = 0  # Reset rejection counter
+                            if consec_dup >= config.MAX_CONSECUTIVE_DUPLICATES:
+                                logger.info(f"{consec_dup} consecutive duplicates; skipping to next NAICS.")
+                                break  # Break to next NAICS
                             continue
-                        consec_dup = 0
+                        
+                        consec_dup = 0  # Reset duplicate counter
+                        
                         variants = [DataCleaner.normalize_text(t) for t in [DataCleaner.display_text(item.get("title")),
                                                                              f"{DataCleaner.clean_agency(item) or ''} {DataCleaner.display_text(item.get('title'))}"]
                                     if len(DataCleaner.normalize_text(t)) >= 30]
@@ -834,40 +847,70 @@ def main():
                             in_run.update(cands)
                             state_store.mark_seen(cands)
                             continue
+                        
                         if DataCleaner.is_expired(item):
                             in_run.update(cands)
                             state_store.mark_seen(cands)
                             stats["expired_skipped"] += 1
                             continue
+                        
                         if not RelevanceScorer.is_within_deadline_window(item):
                             stats["deadline_too_far"] += 1
                             in_run.update(cands)
                             state_store.mark_seen(cands)
                             continue
+                        
                         passes, kw, ex = RelevanceScorer.scope_gate(item)
                         if ex:
                             stats["out_of_scope"] += 1
                             in_run.update(cands)
                             state_store.mark_seen(cands)
+                            consec_reject += 1
+                            if consec_reject >= config.MAX_CONSECUTIVE_REJECTIONS:
+                                logger.info(f"{consec_reject} consecutive rejections; skipping to next NAICS.")
+                                break
                             continue
+                        
                         if not passes:
                             stats["no_tech_scope"] += 1
                             in_run.update(cands)
                             state_store.mark_seen(cands)
+                            consec_reject += 1
+                            if consec_reject >= config.MAX_CONSECUTIVE_REJECTIONS:
+                                logger.info(f"{consec_reject} consecutive rejections; skipping to next NAICS.")
+                                break
                             continue
+                        
                         score, reasons, hard_reject = RelevanceScorer.calculate_score(item)
                         if hard_reject:
                             stats["out_of_budget"] += 1
+                            consec_reject += 1
+                            if consec_reject >= config.MAX_CONSECUTIVE_REJECTIONS:
+                                logger.info(f"{consec_reject} consecutive rejections; skipping to next NAICS.")
+                                break
                             continue
+                        
                         if source == "Federal" and score < config.FEDERAL_MIN_SCORE:
                             stats["federal_low_match"] += 1
                             in_run.update(cands)
                             state_store.mark_seen(cands)
+                            consec_reject += 1
+                            if consec_reject >= config.MAX_CONSECUTIVE_REJECTIONS:
+                                logger.info(f"{consec_reject} consecutive rejections; skipping to next NAICS.")
+                                break
                             continue
+                        
                         if score < config.MIN_RELEVANCE_SCORE:
                             stats["low_relevance_skipped"] += 1
+                            consec_reject += 1
+                            if consec_reject >= config.MAX_CONSECUTIVE_REJECTIONS:
+                                logger.info(f"{consec_reject} consecutive rejections; skipping to next NAICS.")
+                                break
                             continue
-
+                        
+                        # Reset counters on successful match
+                        consec_reject = 0
+                        
                         reasons = [f"Scope: {kw}"] + reasons
                         link = DataCleaner.build_highergov_url(item)
                         committed = {"done": False}

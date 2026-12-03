@@ -61,8 +61,8 @@ class Config:
 
     MIN_BUDGET: int = _env_int("MIN_BUDGET", 50000)
     MAX_BUDGET: int = _env_int("MAX_BUDGET", 800000)
-    MIN_RELEVANCE_SCORE: int = _env_int("MIN_RELEVANCE_SCORE", 2)
-    FEDERAL_MIN_SCORE: int = _env_int("FEDERAL_MIN_SCORE", 4)
+    MIN_RELEVANCE_SCORE: int = _env_int("MIN_RELEVANCE_SCORE", 1)
+    FEDERAL_MIN_SCORE: int = _env_int("FEDERAL_MIN_SCORE", 3)
     STATE_LOCAL_RATIO: float = 0.8  # 80% state/local, 20% federal
     
     # 60-day deadline window (reject if > 60 days out)

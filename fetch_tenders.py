@@ -102,10 +102,10 @@ class Config:
         "food", "snack", "meal", "nutrition", "concession", "restaurant", "catering",
         "cafeteria", "grocery", "beverage", "milk", "bread", "produce", "farm-to-table",
         "salt", "de-icing", "bus", "buses", "vehicle", "auction", "surplus", "supplies",
-        "paper", "textbook", "furniture", "uniform", "apparel", "construction", "renovation",
+        "textbook", "furniture", "uniform", "apparel", "construction", "renovation",
         "roofing", "paving", "asphalt", "hvac", "plumbing", "janitorial", "custodial",
         "cleaning", "landscaping", "mowing", "snow removal", "security guard", "guarding",
-        "hauling", "waste", "recycling", "signage", "pool", "gifted", "reading diagnostic",
+        "hauling", "waste", "recycling", "signage", "gifted", "reading diagnostic",
         "instructional space", "temporary space", "modular building", "portable classroom",
         "refreshment", "transportation services", "printing services",
         # WOSB and set-aside exclusions

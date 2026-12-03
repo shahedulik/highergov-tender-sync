@@ -66,7 +66,7 @@ class Config:
     STATE_LOCAL_RATIO: float = 0.8  # 80% state/local, 20% federal
     
     # 60-day deadline window (reject if > 60 days out)
-    MAX_DAYS_UNTIL_DEADLINE: int = _env_int("MAX_DAYS_UNTIL_DEADLINE", 60)
+    MAX_DAYS_UNTIL_DEADLINE: int = _env_int("MAX_DAYS_UNTIL_DEADLINE", 90)
 
     # Scope gate: work must be tech/digital. Short tokens use word boundaries.
     SCOPE_SHORT: List[str] = ["ai", "app", "apps", "gis", "api", "erp", "crm", "sap", "aws", "it", "iot", "lms", "voip", "saas", "seo"]

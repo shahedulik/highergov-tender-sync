@@ -73,10 +73,11 @@ class Config:
     FILE_TIMEOUT = _env_int("FILE_TIMEOUT", 120)
     MAX_FILE_SIZE_MB = _env_int("MAX_FILE_SIZE_MB", 50)
     MAX_PAGES_TO_FETCH = _env_int("MAX_PAGES_TO_FETCH", 40)
-    MAX_API_CALLS = _env_int("MAX_API_CALLS", 900)
+    MAX_API_CALLS = _env_int("MAX_API_CALLS", 1200)
     MAX_DOCS_PER_TENDER = _env_int("MAX_DOCS_PER_TENDER", 10)
-    MAX_CONSECUTIVE_DUPLICATES = _env_int("MAX_CONSECUTIVE_DUPLICATES", 15)
-    EMPTY_PAGE_LIMIT = _env_int("EMPTY_PAGE_LIMIT", 2)
+    MAX_CONSECUTIVE_DUPLICATES = _env_int("MAX_CONSECUTIVE_DUPLICATES", 25)
+    EMPTY_PAGE_LIMIT = _env_int("EMPTY_PAGE_LIMIT", 3)
+    EVAL_POLICY = os.getenv("EVAL_POLICY", "v15.2")
     INCLUDE_EXTRA_FIELDS = _env_bool("INCLUDE_EXTRA_FIELDS", True)
 
     MIN_BUDGET = _env_int("MIN_BUDGET", 10000)
@@ -339,7 +340,7 @@ class DataCleaner:
         base = cands[0] if cands else ""
         loc = DataCleaner.normalize_text(DataCleaner.clean_location(item) or "")
         est = DataCleaner.clean_est_value(item) or ""
-        return "eval:" + hashlib.md5(f"{source}|{base}|{loc}|{est}".encode()).hexdigest()
+        return "eval:" + hashlib.md5(f"{source}|{base}|{loc}|{est}|{Config.EVAL_POLICY}".encode()).hexdigest()
 
     @staticmethod
     def get_window_id(cands: List[str]) -> str:
@@ -736,26 +737,29 @@ class HigherGovClient:
 
 
 class PageGate:
-    def __init__(self, limit=2):
+    """Stop after N consecutive pages containing zero FRESH items."""
+    def __init__(self, limit=3):
         self.limit = limit
         self.last = None
         self.total = 0
-        self.new = 0
+        self.fresh = 0
         self.streak = 0
 
     def observe(self, page) -> bool:
         if page != self.last:
             if self.last is not None:
-                if self.total > 0 and self.new == 0: self.streak += 1
-                else: self.streak = 0
+                if self.total > 0 and self.fresh == 0:
+                    self.streak += 1
+                else:
+                    self.streak = 0
             self.last = page
             self.total = 0
-            self.new = 0
+            self.fresh = 0
         self.total += 1
         return self.streak >= self.limit
 
-    def mark_new(self):
-        self.new += 1
+    def mark_fresh(self):
+        self.fresh += 1
 
 
 class SlackService:
@@ -1241,20 +1245,22 @@ def main() -> None:
                                 stats["unidentifiable"] += 1; continue
                             eval_id = DataCleaner.get_eval_id(source, item, cands)
                             window_id = DataCleaner.get_window_id(cands)
-                            check_ids = cands + [eval_id, window_id]
-                            in_stream = any(c in seen_in_stream for c in check_ids)
-                            in_run = any(c in seen_in_run for c in check_ids)
-                            in_db = (not in_run) and state_store.is_seen_any(check_ids)
-                            if in_stream or in_run or in_db:
+                            in_stream = any(c in seen_in_stream for c in cands)
+                            in_run = any(c in seen_in_run for c in cands)
+                            cands_db = (not in_run) and state_store.is_seen_any(cands)
+                            if in_stream or in_run or cands_db:
                                 stats["duplicate_skipped"] += 1
-                                seen_in_stream.update(check_ids)
-                                if in_db or in_stream:
-                                    consec_dup += 1
-                                    if consec_dup >= config.MAX_CONSECUTIVE_DUPLICATES:
-                                        stream_exhausted = False; break
+                                seen_in_stream.update(cands); seen_in_run.update(cands)
+                                consec_dup += 1
+                                if consec_dup >= config.MAX_CONSECUTIVE_DUPLICATES:
+                                    stream_exhausted = False; break
                                 continue
                             consec_dup = 0
-                            gate.mark_new()
+                            if state_store.is_seen_any([eval_id, window_id]):
+                                stats["previously_decided"] = stats.get("previously_decided", 0) + 1
+                                seen_in_stream.update(cands); seen_in_run.update(cands)
+                                continue
+                            gate.mark_fresh()
                             variants = DataCleaner.topic_variants(item)
                             if variants and any(v in slack_topics for v in variants):
                                 stats["slack_duplicate_skipped"] += 1

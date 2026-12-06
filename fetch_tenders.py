@@ -960,7 +960,11 @@ class RelevanceScorer:
     _CITY_RE: Dict[str, re.Pattern] = {}
     _CANONICAL_CITY: Dict[str, str] = {c.lower(): c for c in Config.CITY_STATE}
     for _st in ("NY", "NJ", "PA"):
-        _cities = sorted([c for c, s in Config.CITY_STATE.items() if s == _st], key=len, reverse=True)
+        _cities: List[str] = []
+        for _city_name, _state_code in Config.CITY_STATE.items():
+            if _state_code == _st:
+                _cities.append(_city_name)
+        _cities.sort(key=len, reverse=True)
         _CITY_RE[_st] = re.compile(r"\b(?:" + "|".join(re.escape(c.lower()) for c in _cities) + r")\b")
 
     @staticmethod

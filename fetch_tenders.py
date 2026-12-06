@@ -24,7 +24,7 @@ from slack_sdk import WebClient
 from slack_sdk.errors import SlackApiError, SlackRequestError
 from urllib3.util.retry import Retry
 
-BUILD_TAG = "v15-ultimate"
+BUILD_TAG = "v15"
 
 
 def _env_int(name: str, default: int) -> int:
@@ -84,7 +84,7 @@ class Config:
     STRETCH_MAX = _env_int("STRETCH_MAX", 500000)
 
     MIN_RELEVANCE_SCORE = _env_int("MIN_RELEVANCE_SCORE", 70)
-    W_SCOPE, W_COMP, W_ELIG, W_GEO, W_SIZE = 40, 30, 15, 10, 5
+    W_SCOPE, W_COMP, W_GEO, W_SIZE = 45, 35, 15, 5
     STATE_LOCAL_RATIO = 0.8
     MAX_DAYS_UNTIL_DEADLINE = _env_int("MAX_DAYS_UNTIL_DEADLINE", 60)
 
@@ -1011,13 +1011,6 @@ class RelevanceScorer:
         return any(w in sa or w in title for w in Config.WOSB_TOKENS)
 
     @staticmethod
-    def classify_set_aside(item) -> Optional[str]:
-        sa = DataCleaner.display_text(item.get("set_aside") or item.get("type_of_set_aside") or "").lower()
-        if not sa or sa in ("none", "unrestricted", "n/a", "not provided"): return None
-        if "small business" in sa or sa in ("sb", "sba"): return "sb"
-        return "other"
-
-    @staticmethod
     def delivery_core(item) -> bool:
         title = DataCleaner.display_text(item.get("title"))
         if RelevanceScorer._TITLE_DELIVERY_RE.search(title): return True
@@ -1061,7 +1054,7 @@ class RelevanceScorer:
         """NY/NJ/PA gate. Returns (passes, points, reason)."""
         loc = DataCleaner.clean_location(item)
         if not loc:
-            return True, 4, "Location undisclosed"
+            return True, 6, "Location undisclosed"
         targets = RelevanceScorer._TARGET_TOKEN_RE.findall(loc)
         if targets:
             st = RelevanceScorer._STATE_MAP[targets[0].lower()]
@@ -1072,10 +1065,10 @@ class RelevanceScorer:
                 if mm:
                     city = RelevanceScorer._CANONICAL_CITY.get(mm.group(0).lower(), mm.group(0).title())
                     return True, Config.W_GEO, "Priority city: " + city
-            return True, 7, "Target state " + st
+            return True, 10, "Target state " + st
         if RelevanceScorer._NON_TARGET_TOKEN_RE.search(loc):
             return False, 0, "Out-of-target geography"
-        return True, 4, "Location undisclosed"
+        return True, 6, "Location undisclosed"
 
     @staticmethod
     def budget_band(item) -> Tuple[int, bool, Optional[str]]:
@@ -1131,19 +1124,15 @@ class RelevanceScorer:
             return 0, ["Advisory/workforce-only"], True
         text = RelevanceScorer._text(item)
         mixed = any(g in text for g in Config.GOODS_TERMS) or any(a in text for a in Config.ADVISORY_TERMS)
-        scope = 25 if mixed else Config.W_SCOPE
+        scope = 30 if mixed else Config.W_SCOPE
         reasons.append("Software delivery" + (" (mixed)" if mixed else ""))
-        tok = RelevanceScorer.classify_set_aside(item)
         title = DataCleaner.display_text(item.get("title")).lower()
-        if tok == "sb":
-            comp = Config.W_COMP; reasons.append("SB set-aside (low competition)")
-        elif any(s in title for s in Config.SYSTEM_NOUNS):
-            comp = 24; reasons.append("Niche system scope")
+        if any(s in title for s in Config.SYSTEM_NOUNS):
+            comp = 28; reasons.append("Niche system scope")
         elif any(r in text for r in Config.REMOTE_TERMS):
-            comp = 20; reasons.append("Remote-friendly")
+            comp = 22; reasons.append("Remote-friendly")
         else:
-            comp = 12
-        elig = Config.W_ELIG
+            comp = 15
         geo_ok, geo, geo_reason = RelevanceScorer.geo_gate(item)
         if not geo_ok:
             return 0, [geo_reason or "Out-of-target geography"], True
@@ -1152,7 +1141,7 @@ class RelevanceScorer:
         if size_hard:
             return 0, [size_reason or "Value out of band"], True
         if size_reason: reasons.append(size_reason)
-        total = min(100, scope + comp + elig + geo + size_pts)
+        total = min(100, scope + comp + geo + size_pts)
         return total, reasons, False
 
 

@@ -980,6 +980,7 @@ class RelevanceScorer:
         r"ai|artificial intelligence|machine learning|cybersecurity|automation|analytics|"
         r"dashboard|erp|crm|mobile app|application development|it consulting|graphic design|"
         r"advertising|teleproduction|postproduction|training)\b", re.I)
+    
     _STATE_MAP = {"new york": "NY", "ny": "NY", "new jersey": "NJ", "nj": "NJ",
                   "pennsylvania": "PA", "pa": "PA"}
     _COUNTRY_TOKENS = {"usa", "us", "u.s.", "u.s.a.", "united states", "united states of america"}
@@ -996,11 +997,18 @@ class RelevanceScorer:
         "vt", "vermont", "va", "virginia", "wa", "washington", "wv", "west virginia", "wi", "wisconsin",
         "wy", "wyoming", "pr", "puerto rico", "vi", "gu",
     }
+    
+    # FIX: Initialize regex maps safely without class-body loops
     _CITY_RE: Dict[str, re.Pattern] = {}
     _CANONICAL_CITY: Dict[str, str] = {c.lower(): c for c in Config.CITY_STATE}
-    for _st in ("NY", "NJ", "PA"):
-        _cities = sorted([c for c, s in Config.CITY_STATE.items() if s == _st], key=len, reverse=True)
-        _CITY_RE[_st] = re.compile(r"\b(?:" + "|".join(re.escape(c.lower()) for c in _cities) + r")\b")
+    
+    @classmethod
+    def _init_city_regex(cls):
+        if cls._CITY_RE: return
+        for st in ("NY", "NJ", "PA"):
+            cities = sorted([c for c, s in Config.CITY_STATE.items() if s == st], key=len, reverse=True)
+            pattern_str = "|".join(re.escape(c.lower()) for c in cities)
+            cls._CITY_RE[st] = re.compile(r"\b(?:" + pattern_str + r")\b")
 
     @staticmethod
     def _parse_single_amount(s: str) -> Optional[float]:
@@ -1038,22 +1046,28 @@ class RelevanceScorer:
         sa = DataCleaner.display_text(item.get("set_aside") or item.get("type_of_set_aside") or "").lower()
         hm = RelevanceScorer._HARD_EXCLUDE_RE.search(title) or RelevanceScorer._HARD_EXCLUDE_RE.search(sa)
         if hm: return False, None, hm.group(0).lower()
+        
         fit = DataCleaner.naics_fit(item)
         sm = RelevanceScorer._EXCLUDE_RE.search(sa)
         if sm: return False, None, sm.group(0).lower()
+        
         tm = RelevanceScorer._EXCLUDE_RE.search(title)
         if tm and not RelevanceScorer._TECH_TITLE_OVERRIDE_RE.search(title) and not fit:
             return False, None, tm.group(0).lower()
+            
         body_parts: List[str] = []
         for field in ["description", "synopsis", "summary", "scope", "background", "overview"]:
             raw = item.get(field)
             if raw is not None and DataCleaner.is_valid(raw):
                 body_parts.append(DataCleaner.display_text(raw).lower())
         body = " ".join(body_parts)
+        
         ms = RelevanceScorer._SCOPE_RE.search(title + " " + body) or RelevanceScorer._TITLE_SCOPE_RE.search(title)
         if ms: return True, ms.group(0), None
+        
         if fit:
             return True, f"NAICS {fit} ({Config.NAICS_LABELS.get(fit, 'delivery capability')})", None
+            
         return False, None, None
 
     @staticmethod
@@ -1066,6 +1080,7 @@ class RelevanceScorer:
             if not cleaned or cleaned in RelevanceScorer._COUNTRY_TOKENS: continue
             if cleaned in RelevanceScorer._STATE_MAP: return RelevanceScorer._STATE_MAP[cleaned]
             if cleaned in RelevanceScorer._NON_TARGET_STATES: return None
+            
             m_tail = re.search(r"\s+([a-z]{2})$", cleaned)
             if m_tail:
                 code = m_tail.group(1)
@@ -1079,22 +1094,27 @@ class RelevanceScorer:
         mx = RelevanceScorer._parse_num(item.get("estimated_value_max") or item.get("award_amount_max") or item.get("budget_max"))
         ceil = Config.MAX_BUDGET * Config.CEILING_FACTOR
         f = DataCleaner._fmt_money
+        
         if mn is not None and mx is not None:
             overlap = mx >= Config.MIN_BUDGET and mn <= Config.MAX_BUDGET
             ok = overlap and (mx <= ceil or mn >= Config.MIN_BUDGET)
             label = f"{f(mn)} - {f(mx)}"
             return ok, ("Budget " + label + (" (task-order band fits)" if ok else " out of band"))
+            
         if mx is not None and mn is None:
             ok = Config.MIN_BUDGET <= mx <= ceil
             return ok, ("Ceiling " + f(mx) + (" (task orders fit band)" if ok else " out of band"))
+            
         if mn is not None and mx is None:
             ok = Config.MIN_BUDGET <= mn <= Config.MAX_BUDGET
             return ok, ("Floor " + f(mn) + (" in range" if ok else " out of range"))
+            
         val = RelevanceScorer._parse_num(item.get("estimated_value") or item.get("award_amount")
                                          or item.get("value") or item.get("potential_value") or item.get("budget"))
         if val is not None:
             ok = Config.MIN_BUDGET <= val <= Config.MAX_BUDGET
             return ok, ("Budget " + f(val) + (" in range" if ok else " out of range"))
+            
         return False, None
 
     @staticmethod
@@ -1109,31 +1129,39 @@ class RelevanceScorer:
     def calculate_score(item) -> Tuple[int, List[str], bool]:
         score = 0
         reasons: List[str] = []
+        
         in_range, budget_reason = RelevanceScorer.budget_match(item)
         if budget_reason is not None:
             if in_range:
                 score += 2; reasons.append(budget_reason)
             else:
                 return 0, reasons + [budget_reason], True
+                
         fit = DataCleaner.naics_fit(item)
         if fit:
             score += 1
             reasons.append("Business fit: NAICS " + fit)
+            
         loc = DataCleaner.clean_location(item)
         st = RelevanceScorer.location_state(loc)
         if st in ("NY", "NJ", "PA"):
+            # Ensure regex is initialized before use
+            RelevanceScorer._init_city_regex() 
             m = RelevanceScorer._CITY_RE[st].search((loc or "").lower())
             if m:
                 score += 2
-                reasons.append("Priority city: " + RelevanceScorer._CANONICAL_CITY.get(m.group(0).lower(), m.group(0).title()))
+                city_disp = RelevanceScorer._CANONICAL_CITY.get(m.group(0).lower(), m.group(0).title())
+                reasons.append("Priority city: " + city_disp)
             else:
                 score += 1; reasons.append("NY/NJ/PA region")
+                
         agency = DataCleaner.clean_agency(item)
         if agency:
             al = agency.lower()
             for pa in Config.PRIORITY_AGENCIES:
                 if pa.lower() in al:
                     score += 1; reasons.append("Agency: " + pa); break
+                    
         return score, reasons, False
 
 

@@ -24,7 +24,7 @@ from slack_sdk import WebClient
 from slack_sdk.errors import SlackApiError, SlackRequestError
 from urllib3.util.retry import Retry
 
-BUILD_TAG = "v13.1-naics-whitelist"
+BUILD_TAG = "v15-ultimate"
 
 
 def _env_int(name: str, default: int) -> int:
@@ -58,94 +58,69 @@ class Config:
     SENDER_NAME = os.getenv("SENDER_NAME", "Shahedul Islam")
     GITHUB_REPO_URL = os.getenv("GITHUB_REPO_URL", "").strip().rstrip("/")
 
-    MAX_TENDERS_PER_RUN = _env_int("MAX_TENDERS_PER_RUN", 10)
-    # EXACT delivery-capability NAICS whitelist (query + acceptance)
+    MAX_TENDERS_PER_RUN = _env_int("MAX_TENDERS_PER_RUN", 20)
     NAICS_CODES = [c.strip() for c in os.getenv(
         "NAICS_CODES",
-        "541511,541512,541519,423430,518210,541430,541810,512191,561499,611430,611710"
-    ).split(",") if c.strip()]
-    ALLOWED_NAICS: Set[str] = set(NAICS_CODES)
-    NAICS_LABELS = {
-        "541511": "Custom Computer Programming",
-        "541512": "Computer Systems Design",
-        "541519": "Other Computer Related Services",
-        "423430": "Computer & Software Wholesalers",
-        "518210": "Computing Infrastructure / Data Processing / Hosting",
-        "541430": "Graphic Design Services",
-        "541810": "Advertising Agencies",
-        "512191": "Teleproduction & Postproduction",
-        "561499": "All Other Business Support",
-        "611430": "Professional & Management Development Training",
-        "611710": "Educational Support Services",
-    }
+        "541511,541512,541519,518210,513210,511210,541611,541618,541690,"
+        "541430,541810,541890,541910,611430,611710,561499,512191,541370").split(",") if c.strip()]
+    TIER1_NAICS = {"541511", "541512", "541519", "518210", "513210", "511210",
+                   "541611", "541618", "541690"}
+    TIER3_GOODS_NAICS = {"423430", "423420", "443142", "334111", "334112", "334118"}
 
     STATE_DB_PATH = os.getenv("STATE_DB_PATH", "seen_ids.db")
     REQUEST_TIMEOUT = _env_int("REQUEST_TIMEOUT", 15)
     SLACK_TIMEOUT = _env_int("SLACK_TIMEOUT", 120)
     FILE_TIMEOUT = _env_int("FILE_TIMEOUT", 120)
     MAX_FILE_SIZE_MB = _env_int("MAX_FILE_SIZE_MB", 50)
-    MAX_PAGES_TO_FETCH = _env_int("MAX_PAGES_TO_FETCH", 30)
-    MAX_API_CALLS = _env_int("MAX_API_CALLS", 500)
+    MAX_PAGES_TO_FETCH = _env_int("MAX_PAGES_TO_FETCH", 40)
+    MAX_API_CALLS = _env_int("MAX_API_CALLS", 900)
     MAX_DOCS_PER_TENDER = _env_int("MAX_DOCS_PER_TENDER", 10)
     MAX_CONSECUTIVE_DUPLICATES = _env_int("MAX_CONSECUTIVE_DUPLICATES", 15)
     EMPTY_PAGE_LIMIT = _env_int("EMPTY_PAGE_LIMIT", 2)
     INCLUDE_EXTRA_FIELDS = _env_bool("INCLUDE_EXTRA_FIELDS", True)
 
-    MIN_BUDGET = _env_int("MIN_BUDGET", 50000)
-    MAX_BUDGET = _env_int("MAX_BUDGET", 800000)
-    CEILING_FACTOR = 2.0
-    MIN_RELEVANCE_SCORE = _env_int("MIN_RELEVANCE_SCORE", 2)
-    FEDERAL_MIN_SCORE = _env_int("FEDERAL_MIN_SCORE", 2)
+    MIN_BUDGET = _env_int("MIN_BUDGET", 10000)
+    MAX_BUDGET = _env_int("MAX_BUDGET", 100000)
+    STRETCH_MAX = _env_int("STRETCH_MAX", 500000)
+
+    MIN_RELEVANCE_SCORE = _env_int("MIN_RELEVANCE_SCORE", 70)
+    W_SCOPE, W_COMP, W_ELIG, W_GEO, W_SIZE = 40, 30, 15, 10, 5
     STATE_LOCAL_RATIO = 0.8
     MAX_DAYS_UNTIL_DEADLINE = _env_int("MAX_DAYS_UNTIL_DEADLINE", 60)
 
-    SCOPE_PHRASES = [
-        "ai", "genai", "generative ai", "artificial intelligence", "machine learning",
-        "data science", "data analytics", "predictive analytics", "analytics platform",
-        "business intelligence", "power bi", "tableau", "data warehouse", "database",
-        "software", "custom software", "software development", "software implementation",
-        "application development", "app development", "web application", "mobile app",
-        "mobile application", "web development", "website redesign", "website development",
-        "web portal", "citizen portal", "client portal", "patient portal", "data portal",
-        "web-based", "saas", "paas", "cloud", "cloud migration", "cloud hosting", "aws", "azure",
-        "system implementation", "system integration", "api integration", "digital transformation",
-        "it consulting", "technology consulting", "it modernization", "cybersecurity",
-        "information security", "penetration testing", "gis", "geospatial", "arcgis", "lidar",
-        "workflow automation", "process automation", "automation platform", "rpa",
-        "marketing automation", "crm", "erp", "salesforce", "servicenow", "workday",
-        "e-learning", "online training", "educational technology", "edtech", "lms",
-        "learning management", "seo", "search engine optimization", "digital marketing",
-        "content management", "cms", "help desk", "service desk", "it support",
-        "managed it", "it managed services", "video conferencing", "unified communications",
-        "voip", "smart city", "chatbot", "virtual assistant", "permitting system",
-        "case management", "records management", "document management", "digital library",
-        "online library", "appointment system", "scheduling system", "dispatch system", "cad/avl",
-        # creative / production / training / business-support (your delivery NAICS)
-        "graphic design", "advertising", "advertising agency", "marketing", "public relations",
-        "branding", "video production", "postproduction", "post-production", "teleproduction",
-        "animation", "multimedia", "media production", "training", "professional development",
-        "management development", "leadership training", "educational support",
-        "business support", "administrative support", "back office", "call center",
-        "contact center", "document scanning", "digitization", "data entry", "transcription",
-        "translation", "interpretation",
+    WOSB_TOKENS = ["wosb", "edwosb", "women-owned", "women owned", "women's small business"]
+
+    SOFTWARE_DELIVERY = [
+        "implementation", "integration", "migration", "configuration", "deployment",
+        "customization", "modernization", "custom development", "software development",
+        "application development", "web development", "software as a service", "saas",
+        "cloud migration", "system integration", "api integration", "data migration",
+        "workflow automation", "erp", "crm", "ecm", "content management", "case management",
+        "permitting", "licensing", "data platform", "data warehouse", "business intelligence",
+        "document management", "records management", "grant management", "portal",
+        "gis", "geospatial", "asset management", "work order", "311", "chatbot",
     ]
-    TITLE_SCOPE_PHRASES = [
-        "website", "portal", "platform", "analytics", "automation",
-        "mapping", "telecom", "telecommunications", "dashboard", "managed services",
-        "graphic design", "advertising", "training", "production", "design services",
-    ]
-    HARD_EXCLUDE_PHRASES = ["wosb", "edwosb", "women-owned", "women owned", "women's small business"]
-    EXCLUDE_PHRASES = [
-        "food service", "snack", "meal", "nutrition", "concession", "restaurant", "catering",
-        "cafeteria", "grocery", "beverage", "produce", "de-icing", "rock salt", "road salt",
-        "bus rental", "bus service", "charter bus", "vehicle leasing", "auction", "surplus",
-        "office supplies", "textbook", "furniture", "uniform supply", "apparel",
-        "construction", "renovation", "roofing", "paving", "asphalt", "hvac", "plumbing",
-        "janitorial", "custodial", "cleaning service", "landscaping", "mowing", "snow removal",
-        "security guard", "guarding", "hauling", "waste management", "recycling", "signage",
-        "reading diagnostic", "instructional space", "temporary space", "modular building",
-        "portable classroom", "refreshment", "transportation services", "printing services",
-    ]
+    TITLE_DELIVERY = ["website", "web design", "web services", "digital marketing",
+                      "artificial intelligence", "machine learning", "software", "crm",
+                      "erp", "ecm", "portal", "platform", "automation", "gis", "data",
+                      "system", "application", "saas", "cloud", "ai"]
+    SYSTEM_NOUNS = ["erp", "crm", "ecm", "cms", "gis", "sis", "lms", "ehr", "itsm",
+                    "permitting", "case management", "content management", "data platform",
+                    "data warehouse", "portal", "grant management", "asset management",
+                    "website", "utility billing"]
+    GOODS_TERMS = ["computers", "computer hardware", "hardware", "equipment", "laptops",
+                   "desktops", "devices", "peripherals", "supplies", "refresh", "fleet",
+                   "monitors", "printers", "servers", "chromebooks", "tablets", "network gear"]
+    ADVISORY_TERMS = ["marketing plan", "advertising", "branding", "public relations",
+                      "workforce", "job training", "youth training", "strategic plan",
+                      "feasibility study", "assessment", "audit", "consulting study",
+                      "training services", "instructional coaching", "parent engagement"]
+    SKIP_NOTICE_TYPES = ["rfi", "sources sought", "sources-sought", "forecast",
+                         "presolicitation", "pre-solicitation", "market research",
+                         "request for information", "notice of intent", "auction",
+                         "surplus sale", "sale of"]
+    REMOTE_TERMS = ["remote", "virtual", "online", "telework", "off-site", "offsite",
+                    "cloud-based", "work from home"]
 
     CITY_STATE: Dict[str, str] = {}
     _NY = ["Jackson Heights", "Elmhurst", "Woodside", "East Elmhurst", "Corona", "Sunnyside",
@@ -170,13 +145,6 @@ class Config:
     for _c in _NY: CITY_STATE[_c] = "NY"
     for _c in _NJ: CITY_STATE[_c] = "NJ"
     for _c in _PA: CITY_STATE[_c] = "PA"
-
-    PRIORITY_AGENCIES = [
-        "City", "County", "Township", "Borough", "Town of", "Village", "State", "Commonwealth",
-        "Department", "Authority", "Board of Education", "School District", "Public Schools",
-        "University", "College", "Hospital", "Health", "Education", "School", "Transit",
-        "Housing", "Port Authority", "Metropolitan", "Municipal",
-    ]
 
 
 logging.basicConfig(level=logging.INFO,
@@ -302,24 +270,14 @@ class DataCleaner:
                   "naics_codes", "naics_code_list", "naics_list"):
             v = item.get(k)
             if v is None: continue
-            if isinstance(v, (list, tuple)):
-                vals.extend(str(x) for x in v)
-            elif isinstance(v, dict):
-                vals.extend(str(x) for x in v.values())
-            else:
-                vals.append(str(v))
+            if isinstance(v, (list, tuple)): vals.extend(str(x) for x in v)
+            elif isinstance(v, dict): vals.extend(str(x) for x in v.values())
+            else: vals.append(str(v))
         codes: List[str] = []
         for s in vals:
             for c in re.findall(r"\b(\d{6})\b", s):
                 if c not in codes: codes.append(c)
         return codes
-
-    @staticmethod
-    def naics_fit(item: Dict[str, Any]) -> Optional[str]:
-        for c in DataCleaner.get_item_naics(item):
-            if c in Config.ALLOWED_NAICS:
-                return c
-        return None
 
     @staticmethod
     def topic_variants(item: Dict[str, Any]) -> List[str]:
@@ -641,7 +599,7 @@ class DataCleaner:
 
 
 class ResilientHttpClient:
-    def __init__(self, timeout=15, max_file_size_mb=50, file_timeout=120, max_calls=500):
+    def __init__(self, timeout=15, max_file_size_mb=50, file_timeout=120, max_calls=900):
         self.timeout = timeout
         self.file_timeout = file_timeout
         self.max_file_size_mb = max_file_size_mb
@@ -895,7 +853,6 @@ class SlackService:
         contact = cap(DataCleaner.clean_contact(item), 160)
         due = DataCleaner.clean_due_date(item)
         sol = cap(DataCleaner.clean_solicitation_id(item), 60)
-        est = cap(DataCleaner.clean_est_value(item), 60)
         nt_raw = item.get("type") or item.get("notice_type")
         nt = DataCleaner.display_text(nt_raw).upper() if DataCleaner.is_valid(nt_raw) else None
         extras = DataCleaner.get_enrichment_data(item)
@@ -904,14 +861,15 @@ class SlackService:
         tail: List[str] = []
         if location: tail.append("Location : " + esc(location))
         if contact: tail.append("Contact: " + esc(contact))
-        if est: tail.append("AI Estimated Budget : " + esc(est))
         if due: tail.append("Due Date : " + esc(due))
         if self.include_extras:
             if sol: tail.append("Solicitation ID : " + esc(sol))
             if nt: tail.append("Type : " + esc(nt))
             if "Set-Aside" in extras: tail.append("Set-Aside : " + esc(cap(extras["Set-Aside"], 60)))
             if "Category" in extras: tail.append("Category : " + esc(cap(extras["Category"], 80)))
-    
+        if relevance_reasons:
+            tail.append("Match : " + esc(cap("; ".join(relevance_reasons[:4]), 200)))
+
         escaped_summary = None
         if summary:
             overhead = len(topic_part) + sum(len(p) + 3 for p in tail) + 3 + len("Summary : ")
@@ -969,19 +927,11 @@ class SlackService:
 
 
 class RelevanceScorer:
-    _SCOPE_RE = re.compile(r"\b(?:" + "|".join(re.escape(p) for p in Config.SCOPE_PHRASES) + r")\b", re.I)
-    _TITLE_SCOPE_RE = re.compile(r"\b(?:" + "|".join(re.escape(p) for p in Config.TITLE_SCOPE_PHRASES) + r")\b", re.I)
-    _HARD_EXCLUDE_RE = re.compile(r"\b(?:" + "|".join(re.escape(p) for p in Config.HARD_EXCLUDE_PHRASES) + r")\b", re.I)
-    _EXCLUDE_RE = re.compile(r"\b(?:" + "|".join(re.escape(p) for p in Config.EXCLUDE_PHRASES) + r")\b", re.I)
-    _TECH_TITLE_OVERRIDE_RE = re.compile(
-        r"\b(?:software|platform|portal|website|web-based|saas|cloud|database|gis|geospatial|"
-        r"ai|artificial intelligence|machine learning|cybersecurity|automation|analytics|"
-        r"dashboard|erp|crm|mobile app|application development|it consulting|graphic design|"
-        r"advertising|teleproduction|postproduction|training)\b", re.I)
-    
+    _TITLE_DELIVERY_RE = re.compile(
+        r"\b(?:" + "|".join(re.escape(p) for p in Config.TITLE_DELIVERY) + r")\b", re.I)
     _STATE_MAP = {"new york": "NY", "ny": "NY", "new jersey": "NJ", "nj": "NJ",
                   "pennsylvania": "PA", "pa": "PA"}
-    _COUNTRY_TOKENS = {"usa", "us", "u.s.", "u.s.a.", "united states", "united states of america"}
+    _TARGET_TOKEN_RE = re.compile(r"\b(?:new york|new jersey|pennsylvania|ny|nj|pa)\b", re.I)
     _NON_TARGET_STATES = {
         "al", "alabama", "ak", "alaska", "az", "arizona", "ar", "arkansas", "ca", "california",
         "co", "colorado", "ct", "connecticut", "de", "delaware", "dc", "d.c.",
@@ -995,18 +945,19 @@ class RelevanceScorer:
         "vt", "vermont", "va", "virginia", "wa", "washington", "wv", "west virginia", "wi", "wisconsin",
         "wy", "wyoming", "pr", "puerto rico", "vi", "gu",
     }
-    
-    # FIX: Initialize regex maps safely without class-body loops
+    _NON_TARGET_TOKEN_RE = re.compile(
+        r"\b(?:" + "|".join(re.escape(s) for s in sorted(_NON_TARGET_STATES, key=len, reverse=True)) + r")\b", re.I)
+    _COUNTRY_TOKENS = {"usa", "us", "u.s.", "u.s.a.", "united states", "united states of america"}
     _CITY_RE: Dict[str, re.Pattern] = {}
     _CANONICAL_CITY: Dict[str, str] = {c.lower(): c for c in Config.CITY_STATE}
-    
+
     @classmethod
     def _init_city_regex(cls):
         if cls._CITY_RE: return
         for st in ("NY", "NJ", "PA"):
             cities = sorted([c for c, s in Config.CITY_STATE.items() if s == st], key=len, reverse=True)
-            pattern_str = "|".join(re.escape(c.lower()) for c in cities)
-            cls._CITY_RE[st] = re.compile(r"\b(?:" + pattern_str + r")\b")
+            if not cities: continue
+            cls._CITY_RE[st] = re.compile(r"\b(?:" + "|".join(re.escape(c.lower()) for c in cities) + r")\b")
 
     @staticmethod
     def _parse_single_amount(s: str) -> Optional[float]:
@@ -1039,34 +990,56 @@ class RelevanceScorer:
         return RelevanceScorer._parse_single_amount(s)
 
     @staticmethod
-    def scope_gate(item) -> Tuple[bool, Optional[str], Optional[str]]:
+    def _text(item) -> str:
+        return (DataCleaner.display_text(item.get("title")) + " " +
+                " ".join(DataCleaner.display_text(item.get(f) or "")
+                         for f in ["description", "synopsis", "summary", "scope", "background", "overview"])).lower()
+
+    @staticmethod
+    def notice_skip(item) -> bool:
+        nt = DataCleaner.display_text(item.get("type") or item.get("notice_type") or "").lower()
         title = DataCleaner.display_text(item.get("title")).lower()
+        for k in Config.SKIP_NOTICE_TYPES:
+            if k in nt or k in title:
+                return True
+        return False
+
+    @staticmethod
+    def wosb_reject(item) -> bool:
         sa = DataCleaner.display_text(item.get("set_aside") or item.get("type_of_set_aside") or "").lower()
-        hm = RelevanceScorer._HARD_EXCLUDE_RE.search(title) or RelevanceScorer._HARD_EXCLUDE_RE.search(sa)
-        if hm: return False, None, hm.group(0).lower()
-        
-        fit = DataCleaner.naics_fit(item)
-        sm = RelevanceScorer._EXCLUDE_RE.search(sa)
-        if sm: return False, None, sm.group(0).lower()
-        
-        tm = RelevanceScorer._EXCLUDE_RE.search(title)
-        if tm and not RelevanceScorer._TECH_TITLE_OVERRIDE_RE.search(title) and not fit:
-            return False, None, tm.group(0).lower()
-            
-        body_parts: List[str] = []
-        for field in ["description", "synopsis", "summary", "scope", "background", "overview"]:
-            raw = item.get(field)
-            if raw is not None and DataCleaner.is_valid(raw):
-                body_parts.append(DataCleaner.display_text(raw).lower())
-        body = " ".join(body_parts)
-        
-        ms = RelevanceScorer._SCOPE_RE.search(title + " " + body) or RelevanceScorer._TITLE_SCOPE_RE.search(title)
-        if ms: return True, ms.group(0), None
-        
-        if fit:
-            return True, f"NAICS {fit} ({Config.NAICS_LABELS.get(fit, 'delivery capability')})", None
-            
-        return False, None, None
+        title = DataCleaner.display_text(item.get("title")).lower()
+        return any(w in sa or w in title for w in Config.WOSB_TOKENS)
+
+    @staticmethod
+    def classify_set_aside(item) -> Optional[str]:
+        sa = DataCleaner.display_text(item.get("set_aside") or item.get("type_of_set_aside") or "").lower()
+        if not sa or sa in ("none", "unrestricted", "n/a", "not provided"): return None
+        if "small business" in sa or sa in ("sb", "sba"): return "sb"
+        return "other"
+
+    @staticmethod
+    def delivery_core(item) -> bool:
+        title = DataCleaner.display_text(item.get("title"))
+        if RelevanceScorer._TITLE_DELIVERY_RE.search(title): return True
+        return any(s in RelevanceScorer._text(item) for s in Config.SOFTWARE_DELIVERY)
+
+    @staticmethod
+    def goods_dominated(item) -> bool:
+        title = DataCleaner.display_text(item.get("title")).lower()
+        text = RelevanceScorer._text(item)
+        goods = sum(1 for g in Config.GOODS_TERMS if g in text)
+        services = sum(1 for s in Config.SOFTWARE_DELIVERY if s in text)
+        title_goods = any(g in title for g in Config.GOODS_TERMS)
+        title_services = any(s in title for s in Config.SOFTWARE_DELIVERY)
+        naics = set(DataCleaner.get_item_naics(item))
+        tier3 = bool(naics & Config.TIER3_GOODS_NAICS)
+        if (title_goods and not title_services) or (tier3 and services == 0): return True
+        return goods > services and not title_services
+
+    @staticmethod
+    def advisory_only(item) -> bool:
+        title = DataCleaner.display_text(item.get("title")).lower()
+        return any(a in title for a in Config.ADVISORY_TERMS) and not RelevanceScorer.delivery_core(item)
 
     @staticmethod
     def location_state(loc) -> Optional[str]:
@@ -1077,43 +1050,67 @@ class RelevanceScorer:
             cleaned = re.sub(r"\s+", " ", cleaned).strip(" .-")
             if not cleaned or cleaned in RelevanceScorer._COUNTRY_TOKENS: continue
             if cleaned in RelevanceScorer._STATE_MAP: return RelevanceScorer._STATE_MAP[cleaned]
-            if cleaned in RelevanceScorer._NON_TARGET_STATES: return None
-            
             m_tail = re.search(r"\s+([a-z]{2})$", cleaned)
             if m_tail:
                 code = m_tail.group(1)
                 if code in RelevanceScorer._STATE_MAP: return RelevanceScorer._STATE_MAP[code]
-                if code in RelevanceScorer._NON_TARGET_STATES: return None
         return None
 
     @staticmethod
-    def budget_match(item) -> Tuple[bool, Optional[str]]:
+    def geo_gate(item) -> Tuple[bool, int, Optional[str]]:
+        """NY/NJ/PA gate. Returns (passes, points, reason)."""
+        loc = DataCleaner.clean_location(item)
+        if not loc:
+            return True, 4, "Location undisclosed"
+        targets = RelevanceScorer._TARGET_TOKEN_RE.findall(loc)
+        if targets:
+            st = RelevanceScorer._STATE_MAP[targets[0].lower()]
+            RelevanceScorer._init_city_regex()
+            m = RelevanceScorer._CITY_RE.get(st)
+            if m:
+                mm = m.search(loc.lower())
+                if mm:
+                    city = RelevanceScorer._CANONICAL_CITY.get(mm.group(0).lower(), mm.group(0).title())
+                    return True, Config.W_GEO, "Priority city: " + city
+            return True, 7, "Target state " + st
+        if RelevanceScorer._NON_TARGET_TOKEN_RE.search(loc):
+            return False, 0, "Out-of-target geography"
+        return True, 4, "Location undisclosed"
+
+    @staticmethod
+    def budget_band(item) -> Tuple[int, bool, Optional[str]]:
+        f = DataCleaner._fmt_money
         mn = RelevanceScorer._parse_num(item.get("estimated_value_min") or item.get("award_amount_min") or item.get("budget_min"))
         mx = RelevanceScorer._parse_num(item.get("estimated_value_max") or item.get("award_amount_max") or item.get("budget_max"))
-        ceil = Config.MAX_BUDGET * Config.CEILING_FACTOR
-        f = DataCleaner._fmt_money
-        
-        if mn is not None and mx is not None:
-            overlap = mx >= Config.MIN_BUDGET and mn <= Config.MAX_BUDGET
-            ok = overlap and (mx <= ceil or mn >= Config.MIN_BUDGET)
-            label = f"{f(mn)} - {f(mx)}"
-            return ok, ("Budget " + label + (" (task-order band fits)" if ok else " out of band"))
-            
+        single = None
+        if mn is None and mx is None:
+            single = RelevanceScorer._parse_num(item.get("estimated_value") or item.get("award_amount")
+                                                or item.get("value") or item.get("potential_value") or item.get("budget"))
+        if single is None and mn is None and mx is None:
+            return 2, False, None
+        if single is not None:
+            if Config.MIN_BUDGET <= single <= Config.MAX_BUDGET:
+                return Config.W_SIZE, False, "Value " + f(single) + " core band"
+            if Config.MAX_BUDGET < single <= Config.STRETCH_MAX:
+                return 3, False, "Value " + f(single) + " stretch band"
+            return 0, True, "Value " + f(single) + " out of band"
         if mx is not None and mn is None:
-            ok = Config.MIN_BUDGET <= mx <= ceil
-            return ok, ("Ceiling " + f(mx) + (" (task orders fit band)" if ok else " out of band"))
-            
-        if mn is not None and mx is None:
-            ok = Config.MIN_BUDGET <= mn <= Config.MAX_BUDGET
-            return ok, ("Floor " + f(mn) + (" in range" if ok else " out of range"))
-            
-        val = RelevanceScorer._parse_num(item.get("estimated_value") or item.get("award_amount")
-                                         or item.get("value") or item.get("potential_value") or item.get("budget"))
-        if val is not None:
-            ok = Config.MIN_BUDGET <= val <= Config.MAX_BUDGET
-            return ok, ("Budget " + f(val) + (" in range" if ok else " out of range"))
-            
-        return False, None
+            if mx < Config.MIN_BUDGET or mx > Config.STRETCH_MAX:
+                return 0, True, "Ceiling out of band"
+            return (Config.W_SIZE if mx <= Config.MAX_BUDGET else 3), False, "Ceiling " + f(mx)
+        if mn is not None and mx is not None:
+            if mn > Config.STRETCH_MAX or mx < Config.MIN_BUDGET:
+                return 0, True, "Range out of band"
+            if mx > Config.STRETCH_MAX and mn < Config.MIN_BUDGET:
+                return 0, True, "Wide IDIQ above stretch"
+            if mn <= Config.MAX_BUDGET and mx >= Config.MIN_BUDGET:
+                return Config.W_SIZE, False, "Range overlaps core"
+            return 3, False, "Range overlaps stretch"
+        if mn is not None:
+            if Config.MIN_BUDGET <= mn <= Config.MAX_BUDGET: return Config.W_SIZE, False, "Floor " + f(mn) + " core"
+            if mn <= Config.STRETCH_MAX: return 3, False, "Floor " + f(mn) + " stretch"
+            return 0, True, "Floor above stretch"
+        return 2, False, None
 
     @staticmethod
     def is_within_deadline_window(item) -> bool:
@@ -1124,43 +1121,39 @@ class RelevanceScorer:
         return (dt - datetime.now(timezone.utc)).days <= Config.MAX_DAYS_UNTIL_DEADLINE
 
     @staticmethod
-    def calculate_score(item) -> Tuple[int, List[str], bool]:
-        score = 0
+    def weighted_score(item) -> Tuple[int, List[str], bool]:
         reasons: List[str] = []
-        
-        in_range, budget_reason = RelevanceScorer.budget_match(item)
-        if budget_reason is not None:
-            if in_range:
-                score += 2; reasons.append(budget_reason)
-            else:
-                return 0, reasons + [budget_reason], True
-                
-        fit = DataCleaner.naics_fit(item)
-        if fit:
-            score += 1
-            reasons.append("Business fit: NAICS " + fit)
-            
-        loc = DataCleaner.clean_location(item)
-        st = RelevanceScorer.location_state(loc)
-        if st in ("NY", "NJ", "PA"):
-            # Ensure regex is initialized before use
-            RelevanceScorer._init_city_regex() 
-            m = RelevanceScorer._CITY_RE[st].search((loc or "").lower())
-            if m:
-                score += 2
-                city_disp = RelevanceScorer._CANONICAL_CITY.get(m.group(0).lower(), m.group(0).title())
-                reasons.append("Priority city: " + city_disp)
-            else:
-                score += 1; reasons.append("NY/NJ/PA region")
-                
-        agency = DataCleaner.clean_agency(item)
-        if agency:
-            al = agency.lower()
-            for pa in Config.PRIORITY_AGENCIES:
-                if pa.lower() in al:
-                    score += 1; reasons.append("Agency: " + pa); break
-                    
-        return score, reasons, False
+        if not RelevanceScorer.delivery_core(item):
+            return 0, ["No software-delivery core"], True
+        if RelevanceScorer.goods_dominated(item):
+            return 0, ["Goods/hardware-dominated"], True
+        if RelevanceScorer.advisory_only(item):
+            return 0, ["Advisory/workforce-only"], True
+        text = RelevanceScorer._text(item)
+        mixed = any(g in text for g in Config.GOODS_TERMS) or any(a in text for a in Config.ADVISORY_TERMS)
+        scope = 25 if mixed else Config.W_SCOPE
+        reasons.append("Software delivery" + (" (mixed)" if mixed else ""))
+        tok = RelevanceScorer.classify_set_aside(item)
+        title = DataCleaner.display_text(item.get("title")).lower()
+        if tok == "sb":
+            comp = Config.W_COMP; reasons.append("SB set-aside (low competition)")
+        elif any(s in title for s in Config.SYSTEM_NOUNS):
+            comp = 24; reasons.append("Niche system scope")
+        elif any(r in text for r in Config.REMOTE_TERMS):
+            comp = 20; reasons.append("Remote-friendly")
+        else:
+            comp = 12
+        elig = Config.W_ELIG
+        geo_ok, geo, geo_reason = RelevanceScorer.geo_gate(item)
+        if not geo_ok:
+            return 0, [geo_reason or "Out-of-target geography"], True
+        if geo_reason: reasons.append(geo_reason)
+        size_pts, size_hard, size_reason = RelevanceScorer.budget_band(item)
+        if size_hard:
+            return 0, [size_reason or "Value out of band"], True
+        if size_reason: reasons.append(size_reason)
+        total = min(100, scope + comp + elig + geo + size_pts)
+        return total, reasons, False
 
 
 def main() -> None:
@@ -1176,19 +1169,18 @@ def main() -> None:
     n = config.MAX_TENDERS_PER_RUN
     sl_cap = max(1, round(n * config.STATE_LOCAL_RATIO))
     fed_cap = max(0, n - sl_cap)
-    logger.info("NAICS whitelist: %s", ", ".join(config.NAICS_CODES))
-    logger.info("Quota: State/Local=%s Federal=%s (fed>=%s) | budget $%s-$%s | window %sd | pages<=%s | calls<=%s",
-                sl_cap, fed_cap, config.FEDERAL_MIN_SCORE, config.MIN_BUDGET, config.MAX_BUDGET,
-                config.MAX_DAYS_UNTIL_DEADLINE, config.MAX_PAGES_TO_FETCH, config.MAX_API_CALLS)
+    logger.info("Quota: State/Local=%s Federal=%s | value $%s-$%s (max $%s) | min fit %s | window %sd",
+                sl_cap, fed_cap, config.MIN_BUDGET, config.MAX_BUDGET, config.STRETCH_MAX,
+                config.MIN_RELEVANCE_SCORE, config.MAX_DAYS_UNTIL_DEADLINE)
 
     http_client = None
     state_store = None
     collected = 0
     posted = {"State/Local": 0, "Federal": 0}
     stats = {"posted": 0, "backfill_posted": 0, "duplicate_skipped": 0, "slack_duplicate_skipped": 0,
-             "expired_skipped": 0, "out_of_budget": 0, "out_of_scope": 0, "no_tech_scope": 0,
-             "low_relevance_skipped": 0, "federal_low_match": 0, "unidentifiable": 0,
-             "deadline_too_far": 0, "feed_collapse_skipped": 0, "naics_accepted": 0}
+             "expired_skipped": 0, "deadline_too_far": 0, "notice_skipped": 0, "wosb_rejected": 0,
+             "geo_rejected": 0, "hard_rejected": 0, "low_fit_skipped": 0, "unidentifiable": 0,
+             "feed_collapse_skipped": 0}
     abort = False
     resume_page: Dict[Tuple[str, str], int] = {}
     exhausted: Set[Tuple[str, str]] = set()
@@ -1246,8 +1238,6 @@ def main() -> None:
                                 break
                             bucket.add(sig)
                         if gate.observe(page):
-                            logger.info("Stream %s/%s: %s fully-historical pages; stopping.",
-                                        source, naics, gate.streak)
                             stream_exhausted = False; break
                         if collected >= n or abort:
                             stream_exhausted = False; break
@@ -1272,8 +1262,6 @@ def main() -> None:
                                 if in_db or in_stream:
                                     consec_dup += 1
                                     if consec_dup >= config.MAX_CONSECUTIVE_DUPLICATES:
-                                        logger.info("%s consecutive duplicates on %s/%s; stopping.",
-                                                    consec_dup, naics, source)
                                         stream_exhausted = False; break
                                 continue
                             consec_dup = 0
@@ -1292,30 +1280,26 @@ def main() -> None:
                                 seen_in_stream.update(cands + [window_id])
                                 seen_in_run.update(cands + [window_id])
                                 state_store.mark_seen([window_id]); continue
-                            passes, kw, ex = RelevanceScorer.scope_gate(item)
-                            if ex:
-                                stats["out_of_scope"] += 1
+                            if RelevanceScorer.notice_skip(item):
+                                stats["notice_skipped"] += 1
                                 seen_in_stream.update(cands); seen_in_run.update(cands)
                                 state_store.mark_seen(cands); continue
-                            if not passes:
-                                stats["no_tech_scope"] += 1
+                            if RelevanceScorer.wosb_reject(item):
+                                stats["wosb_rejected"] += 1
                                 seen_in_stream.update(cands); seen_in_run.update(cands)
                                 state_store.mark_seen(cands); continue
-                            if DataCleaner.naics_fit(item):
-                                stats["naics_accepted"] += 1
-                            score, reasons, hard_reject = RelevanceScorer.calculate_score(item)
-                            score += 1
-                            reasons = ["Scope: " + str(kw)] + reasons
-                            if hard_reject:
-                                stats["out_of_budget"] += 1
+                            geo_ok, geo_pts, geo_reason = RelevanceScorer.geo_gate(item)
+                            if not geo_ok:
+                                stats["geo_rejected"] += 1
                                 seen_in_stream.update([eval_id]); seen_in_run.update([eval_id])
                                 state_store.mark_seen([eval_id]); continue
-                            if source == "Federal" and score < config.FEDERAL_MIN_SCORE:
-                                stats["federal_low_match"] += 1
+                            score, reasons, hard = RelevanceScorer.weighted_score(item)
+                            if hard:
+                                stats["hard_rejected"] += 1
                                 seen_in_stream.update([eval_id]); seen_in_run.update([eval_id])
                                 state_store.mark_seen([eval_id]); continue
                             if score < config.MIN_RELEVANCE_SCORE:
-                                stats["low_relevance_skipped"] += 1
+                                stats["low_fit_skipped"] += 1
                                 seen_in_stream.update([eval_id]); seen_in_run.update([eval_id])
                                 state_store.mark_seen([eval_id]); continue
 
@@ -1329,14 +1313,14 @@ def main() -> None:
                                     committed["done"] = True
 
                             if slack.post_tender(item, link, hg, on_main_posted=_commit,
-                                                 relevance_reasons=reasons):
+                                                 relevance_reasons=[f"Fit {score}/100"] + reasons):
                                 _commit()
                                 slack_topics.update(variants)
                                 collected += 1
                                 posted[source] += 1
                                 stats["posted"] += 1
                                 if pass_label == "backfill": stats["backfill_posted"] += 1
-                                logger.info("Posted [%s%s] (score %s/5): %s", source,
+                                logger.info("Posted [%s%s] fit %s/100: %s", source,
                                             " - backfill" if pass_label == "backfill" else "",
                                             score, DataCleaner.display_text(item.get("title"))[:60])
                                 if posted[source] >= cap:
@@ -1362,7 +1346,7 @@ def main() -> None:
             link = (SlackService._safe_slack_url(config.GITHUB_REPO_URL + "/settings/secrets/actions/HIGHERGOV_API_KEY")
                     if config.GITHUB_REPO_URL
                     else "GitHub repo -> Settings -> Secrets and variables -> Actions -> HIGHERGOV_API_KEY")
-            slack._safe_message("🚨 CRITICAL: HigherGov API key EXPIRED or INVALID - collection stopped.\n"
+            slack._safe_message("CRITICAL: HigherGov API key EXPIRED or INVALID - collection stopped.\n"
                                 "1) Get your new key from HigherGov\n2) Update it here: " + link +
                                 "\n3) Re-run this workflow.", unfurl=False)
             logger.critical("Expired-key alert posted to Slack.")

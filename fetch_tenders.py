@@ -911,9 +911,7 @@ class SlackService:
             if nt: tail.append("Type : " + esc(nt))
             if "Set-Aside" in extras: tail.append("Set-Aside : " + esc(cap(extras["Set-Aside"], 60)))
             if "Category" in extras: tail.append("Category : " + esc(cap(extras["Category"], 80)))
-        if relevance_reasons:
-            tail.append("Match : " + esc(cap("; ".join(relevance_reasons[:3]), 160)))
-
+    
         escaped_summary = None
         if summary:
             overhead = len(topic_part) + sum(len(p) + 3 for p in tail) + 3 + len("Summary : ")

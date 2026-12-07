@@ -24,7 +24,7 @@ from slack_sdk import WebClient
 from slack_sdk.errors import SlackApiError, SlackRequestError
 from urllib3.util.retry import Retry
 
-BUILD_TAG = "v15.5-20quota-clean-summary"
+BUILD_TAG = "v16.0-collector"
 
 
 def _env_int(name: str, default: int) -> int:
@@ -54,85 +54,110 @@ def _env_bool(name: str, default: bool = True) -> bool:
     return raw.strip().lower() in ("true", "1", "yes", "on")
 
 
+def _clean_search_id(raw: Optional[str]) -> str:
+    """Accepts either a raw HigherGov search_id token or a full HigherGov search URL."""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    if "://" in s or "?" in s or "searchid=" in s.lower() or "search_id=" in s.lower():
+        parsed = urlparse(s if "://" in s else "https://www.highergov.com/?" + s.lstrip("?"))
+        qs = parse_qs(parsed.query)
+        for key in ("searchID", "search_id", "searchId"):
+            vals = qs.get(key)
+            if vals and vals[0].strip():
+                return vals[0].strip()
+    return s
+
+
 def _redact_secrets(text: Any) -> str:
     s = str(text or "")
     s = re.sub(r"(api_key=)[^&\s\"')]+", r"\1REDACTED", s, flags=re.I)
+    s = re.sub(r"(Bearer\s+)[A-Za-z0-9._-]+", r"\1REDACTED", s, flags=re.I)
     s = re.sub(r"xox[baprs]-[A-Za-z0-9-]+", "xox-REDACTED", s)
     return s
 
 
 class Config:
     HIGHERGOV_API_KEY = os.getenv("HIGHERGOV_API_KEY", "").strip()
-    HIGHERGOV_SL_SEARCH_ID = os.getenv("HIGHERGOV_SL_SEARCH_ID", "").strip()
-    HIGHERGOV_FED_SEARCH_ID = os.getenv("HIGHERGOV_FED_SEARCH_ID", "").strip()
+    HIGHERGOV_SEARCH_ID = _clean_search_id(os.getenv("HIGHERGOV_SEARCH_ID", ""))
+    HIGHERGOV_SL_SEARCH_ID = _clean_search_id(os.getenv("HIGHERGOV_SL_SEARCH_ID", ""))
+    HIGHERGOV_FED_SEARCH_ID = _clean_search_id(os.getenv("HIGHERGOV_FED_SEARCH_ID", ""))
+
     SLACK_BOT_TOKEN = os.getenv("SLACK_BOT_TOKEN", "").strip()
     SLACK_CHANNEL_ID = os.getenv("SLACK_CHANNEL_ID", "").strip()
-    SENDER_NAME = os.getenv("SENDER_NAME", "Shahedul Islam")
+    SENDER_NAME = os.getenv("SENDER_NAME", "Shahedul Islam").strip() or "Shahedul Islam"
     GITHUB_REPO_URL = os.getenv("GITHUB_REPO_URL", "").strip().rstrip("/")
+    ALERT_ON_AUTH_FAILURE = _env_bool("ALERT_ON_AUTH_FAILURE", True)
 
     MAX_TENDERS_PER_RUN = _env_int("MAX_TENDERS_PER_RUN", 20)
+    STATE_LOCAL_RATIO = _env_float("STATE_LOCAL_RATIO", 0.8)
+
     NAICS_CODES = [c.strip() for c in os.getenv(
         "NAICS_CODES",
         "541511,541512,541519,518210,513210,511210,541611,541618,541690,"
         "541430,541810,541890,541910,611430,611710,561499,512191,541370"
     ).split(",") if c.strip()]
-    TIER1_NAICS = {
+    ALLOWED_NAICS: Set[str] = set(NAICS_CODES)
+    TIER1_NAICS: Set[str] = {
         "541511", "541512", "541519", "518210", "513210", "511210",
         "541611", "541618", "541690",
     }
-    TIER3_GOODS_NAICS = {"423430", "423420", "443142", "334111", "334112", "334118"}
+    TIER3_GOODS_NAICS: Set[str] = {
+        "423430", "423420", "443142", "334111", "334112", "334118",
+    }
 
     STATE_DB_PATH = os.getenv("STATE_DB_PATH", "seen_ids.db")
     REQUEST_TIMEOUT = _env_int("REQUEST_TIMEOUT", 25)
     SLACK_TIMEOUT = _env_int("SLACK_TIMEOUT", 120)
     FILE_TIMEOUT = _env_int("FILE_TIMEOUT", 120)
     MAX_FILE_SIZE_MB = _env_int("MAX_FILE_SIZE_MB", 50)
-
-    # Pagination, rate-limit pacing, and date-harvest settings
-    PAGE_SIZE = _env_int("PAGE_SIZE", 100)
-    MIN_API_INTERVAL_SEC = _env_float("MIN_API_INTERVAL_SEC", 0.65)
-    MAX_PAGES_TO_FETCH = _env_int("MAX_PAGES_TO_FETCH", 30)
-    PAGES_PER_WAVE = _env_int("PAGES_PER_WAVE", 2)
-    DATE_LOOKBACK_DAYS = _env_int("DATE_LOOKBACK_DAYS", 21)
-    MAX_DATE_STREAM_PAGES = _env_int("MAX_DATE_STREAM_PAGES", 15)
-    MAX_API_CALLS = _env_int("MAX_API_CALLS", 900)
     MAX_DOCS_PER_TENDER = _env_int("MAX_DOCS_PER_TENDER", 10)
-    MAX_CONSECUTIVE_DUPLICATES = _env_int("MAX_CONSECUTIVE_DUPLICATES", 300)
-    EMPTY_PAGE_LIMIT = _env_int("EMPTY_PAGE_LIMIT", 10)
 
-    # Summary formatting: strict 2-3 lines max (~260 characters)
-    MAX_SUMMARY_CHARS = _env_int("MAX_SUMMARY_CHARS", 260)
+    PAGE_SIZE = max(10, min(100, _env_int("PAGE_SIZE", 50)))
+    MAX_RECORDS_PER_RUN = _env_int("MAX_RECORDS_PER_RUN", 1200)
+    MAX_API_CALLS = _env_int("MAX_API_CALLS", 120)
+    MIN_API_INTERVAL_SEC = _env_float("MIN_API_INTERVAL_SEC", 0.5)
+    MAX_PAGES_TO_FETCH = _env_int("MAX_PAGES_TO_FETCH", 25)
+    PAGES_PER_WAVE = _env_int("PAGES_PER_WAVE", 1)
+    DATE_LOOKBACK_DAYS = _env_int("DATE_LOOKBACK_DAYS", 5)
+    MAX_CONSECUTIVE_DUPLICATES = _env_int("MAX_CONSECUTIVE_DUPLICATES", 150)
+    EMPTY_PAGE_LIMIT = _env_int("EMPTY_PAGE_LIMIT", 4)
+
+    MAX_SUMMARY_CHARS = _env_int("MAX_SUMMARY_CHARS", 250)
     MAX_SUMMARY_SENTENCES = _env_int("MAX_SUMMARY_SENTENCES", 2)
     INCLUDE_EXTRA_FIELDS = _env_bool("INCLUDE_EXTRA_FIELDS", True)
+    INCLUDE_MATCH_REASON = _env_bool("INCLUDE_MATCH_REASON", False)
 
-    # Value bands ($10k-$100k core, $100k-$500k stretch; tolerant ceiling for noisy HigherGov AI estimates)
     MIN_BUDGET = _env_int("MIN_BUDGET", 10000)
-    MAX_BUDGET = _env_int("MAX_BUDGET", 100000)
-    STRETCH_MAX = _env_int("STRETCH_MAX", 500000)
-    AI_EST_HARD_FLOOR_MAX = _env_int("AI_EST_HARD_FLOOR_MAX", 2000000)
+    MAX_BUDGET = _env_int("MAX_BUDGET", 800000)
+    CEILING_FACTOR = _env_float("CEILING_FACTOR", 3.0)
+    HARD_MAX_CEILING = _env_int("HARD_MAX_CEILING", 10000000)
 
-    # Weighted fit thresholds (Scope 45, Comp 35, Geo 15, Size 5 = 100)
-    MIN_RELEVANCE_SCORE = _env_int("MIN_RELEVANCE_SCORE", 70)
-    ALLOW_RESERVE_FILL = _env_bool("ALLOW_RESERVE_FILL", True)
-    RESERVE_MIN_SCORE = _env_int("RESERVE_MIN_SCORE", 56)
+    MAX_DAYS_UNTIL_DEADLINE = _env_int("MAX_DAYS_UNTIL_DEADLINE", 60)
     ALLOW_REMOTE_FEDERAL = _env_bool("ALLOW_REMOTE_FEDERAL", True)
-    W_SCOPE, W_COMP, W_GEO, W_SIZE = 45, 35, 15, 5
-    STATE_LOCAL_RATIO = 0.8
-    MAX_DAYS_UNTIL_DEADLINE = _env_int("MAX_DAYS_UNTIL_DEADLINE", 75)
 
-    # Bumped policy namespace unlocks items previously dropped by v15.4 AI-value/geo filters
     EVAL_POLICY = os.getenv("EVAL_POLICY", "").strip() or (
-        f"v15.5-p{MIN_RELEVANCE_SCORE}-r{RESERVE_MIN_SCORE}-"
-        f"{MIN_BUDGET}-{STRETCH_MAX}-{MAX_DAYS_UNTIL_DEADLINE}"
+        f"v16.0-{MIN_BUDGET}-{MAX_BUDGET}-c{CEILING_FACTOR}-d{MAX_DAYS_UNTIL_DEADLINE}"
     )
 
-    WOSB_TOKENS = ["wosb", "edwosb", "women-owned", "women owned", "women's small business"]
+    HARD_EXCLUDE_WOSB = [
+        "wosb", "edwosb", "women-owned", "women owned", "women's small business",
+        "woman-owned", "woman owned",
+    ]
+    SKIP_NOTICE_TYPES = [
+        "rfi", "sources sought", "sources-sought", "presolicitation", "pre-solicitation",
+        "market research", "request for information", "notice of intent",
+        "intent to sole source", "sole source notice", "auction", "surplus sale", "sale of",
+    ]
+    SKIP_NOTICE_TYPE_ONLY = [
+        "forecast", "special notice", "award notice", "award", "justification", "grant",
+    ]
 
     SOFTWARE_DELIVERY = [
         "implementation", "integration", "migration", "configuration", "deployment",
         "customization", "modernization", "custom development", "software development",
         "application development", "web development", "website redesign", "website development",
-        "mobile application", "mobile app", "software as a service", "saas",
+        "website hosting", "mobile application", "mobile app", "software as a service", "saas",
         "cloud migration", "cloud hosting", "vendor-hosted", "hosted solution",
         "system integration", "api integration", "data migration", "workflow automation",
         "erp", "crm", "ecm", "cms", "lms", "ehr", "emr", "itsm", "content management",
@@ -140,11 +165,11 @@ class Config:
         "business intelligence", "analytics platform", "dashboard", "document management",
         "records management", "grant management", "web portal", "portal", "gis",
         "geospatial", "asset management", "work order", "311", "chatbot",
-        "artificial intelligence", "machine learning", "generative ai", "cybersecurity software",
-        "software maintenance", "software support", "software licensing", "digital transformation",
+        "artificial intelligence", "machine learning", "generative ai", "cybersecurity",
+        "software maintenance", "software support", "software", "digital transformation",
         "database", "sharepoint", "salesforce", "servicenow", "drupal", "wordpress",
         "billing system", "utility billing", "scheduling system", "learning management",
-        "electronic health", "financial system", "hris", "payroll system", "ticketing system",
+        "electronic health", "it consulting", "technical support", "digital marketing",
     ]
     TITLE_DELIVERY = [
         "website", "web design", "web services", "web portal", "web-based", "digital marketing",
@@ -154,36 +179,28 @@ class Config:
         "dashboard", "database", "analytics", "it services", "information technology",
         "permitting", "modernization", "intranet", "redesign",
     ]
-    SYSTEM_NOUNS = [
-        "erp", "crm", "ecm", "cms", "gis", "sis", "lms", "ehr", "emr", "itsm", "permitting",
-        "case management", "content management", "data platform", "data warehouse",
-        "portal", "grant management", "asset management", "website", "utility billing",
-        "document management", "records management", "work order", "311", "chatbot",
-        "dashboard", "billing system", "ticketing",
+    PURE_GOODS_TERMS = [
+        "laptops", "desktops", "chromebooks", "monitors", "printers", "toner",
+        "cabling", "furniture", "vehicles", "trucks", "uniforms", "janitorial",
+        "hvac", "roofing", "paving", "plumbing", "excavation", "mowing",
     ]
-    GOODS_TERMS = [
-        "computers", "computer hardware", "hardware", "equipment", "laptops", "desktops",
-        "devices", "peripherals", "supplies", "refresh", "fleet", "monitors", "printers",
-        "servers", "chromebooks", "tablets", "network gear", "cabling", "toner",
-    ]
-    ADVISORY_TERMS = [
-        "marketing plan", "advertising", "branding", "public relations", "workforce",
-        "job training", "youth training", "strategic plan", "feasibility study",
-        "assessment", "audit", "consulting study", "training services",
-        "instructional coaching", "parent engagement",
-    ]
-    SKIP_NOTICE_TYPES = [
-        "rfi", "sources sought", "sources-sought", "presolicitation", "pre-solicitation",
-        "market research", "request for information", "notice of intent",
-        "intent to sole source", "sole source notice", "auction", "surplus sale", "sale of",
-    ]
-    SKIP_NOTICE_TYPE_ONLY = ["forecast", "special notice", "award notice", "justification", "grant"]
     REMOTE_TERMS = [
         "remote", "virtual", "online", "telework", "off-site", "offsite",
         "cloud-based", "cloud hosted", "vendor-hosted", "contractor-hosted",
         "contractor facility", "contractor's facility", "work from home",
         "anywhere in the u.s", "nationwide", "saas", "software as a service",
     ]
+
+    CITY_OVERRIDES: Dict[str, str] = {
+        "west new york": "NJ",
+        "east newark": "NJ",
+        "newark": "NJ",
+        "jersey city": "NJ",
+        "atlantic city": "NJ",
+        "new brunswick": "NJ",
+        "new rochelle": "NY",
+        "new york city": "NY",
+    }
 
     CITY_STATE: Dict[str, str] = {}
     _NY = [
@@ -248,7 +265,9 @@ _PHONE_RE = re.compile(r"(?<!\d)(?:\+?\d{1,3}[-.\s])?\(?\d{3}\)?[-.\s]\d{3}[-.\s
 class StateStore:
     def __init__(self, db_path: str):
         self.db_path = db_path
-        os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
+        parent = os.path.dirname(os.path.abspath(db_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         try:
             self._connect_and_init()
             self.prune_stale_daily_ids()
@@ -263,7 +282,7 @@ class StateStore:
             self.conn.execute("PRAGMA journal_mode=WAL;")
             self.conn.execute("PRAGMA synchronous=NORMAL;")
         except sqlite3.DatabaseError:
-            logger.warning("WAL unavailable; using default journal mode.")
+            pass
         self.conn.execute("PRAGMA busy_timeout=5000;")
         self.conn.execute("CREATE TABLE IF NOT EXISTS seen_ids (id TEXT PRIMARY KEY)")
         self.conn.execute(
@@ -276,12 +295,11 @@ class StateStore:
 
     def prune_stale_daily_ids(self) -> None:
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        self.conn.execute(
-            "DELETE FROM seen_ids WHERE id >= 'dtf:0' AND id < ?", (f"dtf:{today}:",)
-        )
-        self.conn.execute(
-            "DELETE FROM seen_ids WHERE id >= 'exh:0' AND id < ?", (f"exh:{today}:",)
-        )
+        for prefix in ("dtf:", "exh:day:", "alert:"):
+            self.conn.execute(
+                "DELETE FROM seen_ids WHERE id >= ? AND id < ?",
+                (prefix + "0", f"{prefix}{today}:"),
+            )
         self.conn.commit()
 
     def count(self) -> int:
@@ -309,13 +327,14 @@ class StateStore:
             logger.warning("Cursor update skipped: %s", _redact_secrets(e))
 
     def is_seen_any(self, ids: List[str]) -> bool:
-        if not ids:
+        clean_ids = [i for i in ids if i]
+        if not clean_ids:
             return False
-        ph = ",".join("?" * len(ids))
+        ph = ",".join("?" * len(clean_ids))
         try:
             return (
                 self.conn.execute(
-                    "SELECT 1 FROM seen_ids WHERE id IN (" + ph + ") LIMIT 1", ids
+                    f"SELECT 1 FROM seen_ids WHERE id IN ({ph}) LIMIT 1", clean_ids
                 ).fetchone()
                 is not None
             )
@@ -325,19 +344,18 @@ class StateStore:
             return False
 
     def mark_seen(self, ids: List[str], checkpoint: bool = False) -> None:
-        if not ids:
+        clean_ids = [i for i in ids if i]
+        if not clean_ids:
             return
         try:
-            self._insert(ids, checkpoint)
+            self._insert(clean_ids, checkpoint)
         except sqlite3.DatabaseError:
             logger.critical("State write failed; rebuilding, retrying once.")
             self._rebuild()
-            self._insert(ids, checkpoint)
+            self._insert(clean_ids, checkpoint)
 
     def _insert(self, ids: List[str], checkpoint: bool = False) -> None:
-        self.conn.executemany(
-            "INSERT OR IGNORE INTO seen_ids (id) VALUES (?)", [(i,) for i in ids if i]
-        )
+        self.conn.executemany("INSERT OR IGNORE INTO seen_ids (id) VALUES (?)", [(i,) for i in ids])
         self.conn.commit()
         if checkpoint:
             try:
@@ -351,7 +369,7 @@ class StateStore:
         except Exception:
             pass
         try:
-            os.replace(self.db_path, self.db_path + ".corrupt-" + str(int(time.time())))
+            os.replace(self.db_path, f"{self.db_path}.corrupt-{int(time.time())}")
         except OSError:
             pass
         self._connect_and_init()
@@ -368,7 +386,7 @@ class DataCleaner:
     INVALID_VALUES = {
         "none", "n/a", "na", "null", "", "0", "not provided", "not disclosed",
         "not specified", "unknown", "solicitation", "rfp", "ifb", "rfq",
-        "notice", "tbd", "tba", "to be determined", "to be announced",
+        "notice", "tbd", "tba", "to be determined", "to be announced", "unspecified",
     }
     DATE_FORMATS = (
         "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d", "%m/%d/%Y",
@@ -377,7 +395,6 @@ class DataCleaner:
     DATE_ONLY_FORMATS = {"%Y-%m-%d", "%m/%d/%Y", "%d-%b-%Y"}
     BASE_URL = "https://www.highergov.com/contract-opportunity/"
 
-    # Regexes for clean 2-3 line executive summaries
     _WORK_DETAILS_SPLIT_RE = re.compile(
         r"\b(?:work\s+details|scope\s+of\s+work|key\s+requirements|deliverables|project\s+details)\s*:?\s*",
         re.I,
@@ -404,7 +421,7 @@ class DataCleaner:
         if val is None or isinstance(val, bool):
             return ""
         if isinstance(val, dict):
-            parts = []
+            parts: List[str] = []
             for k in preferred_keys:
                 v = val.get(k)
                 if v and not isinstance(v, (dict, list, bool)):
@@ -501,15 +518,20 @@ class DataCleaner:
     def topic_variants(item: Dict[str, Any]) -> List[str]:
         title = DataCleaner.display_text(item.get("title"))
         agency = DataCleaner.clean_agency(item)
+        sol = DataCleaner.clean_solicitation_id(item)
         out: List[str] = []
         if title:
             nt = DataCleaner.normalize_text(title)
-            if len(nt) >= 30:
+            if len(nt) >= 24:
                 out.append(nt[:160])
             if agency:
-                comb = DataCleaner.normalize_text(agency + " " + title)
-                if len(comb) >= 30:
+                comb = DataCleaner.normalize_text(f"{agency} {title}")
+                if len(comb) >= 24:
                     out.append(comb[:160])
+        if sol and agency:
+            sol_key = DataCleaner.normalize_text(f"sol:{agency}:{sol}")
+            if len(sol_key) >= 12:
+                out.append(sol_key)
         return out
 
     @staticmethod
@@ -522,7 +544,7 @@ class DataCleaner:
                 seen.add(c)
                 cands.append(c)
 
-        for k in ["opportunity_id", "opportunity_key", "opp_key", "key", "highergov_id"]:
+        for k in ("opportunity_id", "opportunity_key", "opp_key", "key", "highergov_id"):
             v = item.get(k)
             if DataCleaner.is_valid(v) and not isinstance(v, (dict, list)):
                 raw = str(v).strip()
@@ -545,13 +567,13 @@ class DataCleaner:
 
         sol_num = DataCleaner.clean_solicitation_id(item)
         if sol_num and agency_norm:
-            add("sol:" + hashlib.md5(DataCleaner.normalize_text(agency + "|" + sol_num).encode()).hexdigest())
+            add("sol:" + hashlib.md5(DataCleaner.normalize_text(f"{agency}|{sol_num}").encode()).hexdigest())
 
         url = DataCleaner.build_highergov_url(item)
         title = DataCleaner.display_text(item.get("title"))
         if url != DataCleaner.BASE_URL and "?search=" not in url:
             add("url:" + hashlib.md5(url.encode()).hexdigest())
-            add(hashlib.md5((url + "|" + title).encode()).hexdigest())
+            add(hashlib.md5(f"{url}|{title}".encode()).hexdigest())
 
         nt = DataCleaner.normalize_text(title)
         if title and (agency_norm or sol_num):
@@ -565,8 +587,8 @@ class DataCleaner:
         if len(nt) >= 30 and agency_norm:
             loc_state = RelevanceScorer.location_state(DataCleaner.clean_location(item) or "") or ""
             if loc_state:
-                add("tfp:" + hashlib.md5((nt + "|" + agency_norm + "|" + loc_state).encode()).hexdigest())
-            add("afp:" + hashlib.md5((nt + "|" + agency_norm).encode()).hexdigest())
+                add("tfp:" + hashlib.md5(f"{nt}|{agency_norm}|{loc_state}".encode()).hexdigest())
+            add("afp:" + hashlib.md5(f"{nt}|{agency_norm}".encode()).hexdigest())
         return cands
 
     @staticmethod
@@ -587,10 +609,11 @@ class DataCleaner:
 
     @staticmethod
     def get_exhausted_id(stream_key: str, permanent: bool = False) -> str:
+        digest = hashlib.md5(stream_key.encode()).hexdigest()
         if permanent:
-            return "exh:perm:" + hashlib.md5(stream_key.encode()).hexdigest()
+            return f"exh:perm:{digest}"
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        return f"exh:{today}:" + hashlib.md5(stream_key.encode()).hexdigest()
+        return f"exh:day:{today}:{digest}"
 
     @staticmethod
     def _from_epoch(v: float) -> Optional[datetime]:
@@ -647,6 +670,11 @@ class DataCleaner:
 
     @staticmethod
     def is_expired(item: Dict[str, Any]) -> bool:
+        status = str(item.get("status") or "").strip().lower()
+        if status in {"closed", "archived", "cancelled", "canceled", "awarded", "inactive"}:
+            return True
+        if item.get("is_active") is False:
+            return True
         dt = DataCleaner.parse_date(DataCleaner.deadline_raw(item))
         return dt < datetime.now(timezone.utc) if dt else False
 
@@ -656,7 +684,7 @@ class DataCleaner:
 
     @staticmethod
     def build_highergov_url(item: Dict[str, Any]) -> str:
-        for f in ["path", "opportunity_path", "ui_url", "highergov_url", "url", "link"]:
+        for f in ("path", "opportunity_path", "ui_url", "highergov_url", "url", "link"):
             v = item.get(f)
             if DataCleaner.is_valid(v) and not isinstance(v, (dict, list)):
                 vs = str(v).strip()
@@ -713,7 +741,7 @@ class DataCleaner:
             loc = loc[0]
         if isinstance(loc, dict):
             raw_parts = [loc.get("city"), loc.get("state"), loc.get("country")]
-            parts = []
+            parts: List[str] = []
             for p in raw_parts:
                 t = DataCleaner.unwrap_text(p, ("code", "name", "title"))
                 if t and t.lower() not in DataCleaner.INVALID_VALUES:
@@ -762,24 +790,24 @@ class DataCleaner:
     @staticmethod
     def clean_contact(item: Dict[str, Any]) -> Optional[str]:
         name = title = email = phone = None
-        for k in ["primary_contact_name", "contact_name", "point_of_contact_name"]:
+        for k in ("primary_contact_name", "contact_name", "point_of_contact_name"):
             v = item.get(k)
             if DataCleaner.is_valid(v) and not isinstance(v, (dict, list)) and not str(v).strip().startswith("{"):
                 name = DataCleaner.display_text(v)
                 break
-        for k in ["primary_contact_title", "contact_title", "point_of_contact_title"]:
+        for k in ("primary_contact_title", "contact_title", "point_of_contact_title"):
             v = item.get(k)
             if DataCleaner.is_valid(v) and not isinstance(v, (dict, list)) and not str(v).strip().startswith("{"):
                 title = DataCleaner.display_text(v)
                 break
-        for k in ["primary_contact_email", "contact_email", "point_of_contact_email"]:
+        for k in ("primary_contact_email", "contact_email", "point_of_contact_email"):
             v = item.get(k)
             if DataCleaner.is_valid(v):
                 m = _EMAIL_RE.search(str(v))
                 if m:
                     email = m.group(0)
                     break
-        for k in ["primary_contact_phone", "contact_phone", "point_of_contact_phone"]:
+        for k in ("primary_contact_phone", "contact_phone", "point_of_contact_phone"):
             v = item.get(k)
             if DataCleaner.is_valid(v):
                 p = DataCleaner._extract_phone(v, explicit_phone_field=True)
@@ -788,7 +816,7 @@ class DataCleaner:
                     break
 
         stack: List[Tuple[Any, int]] = []
-        for f in ["primary_contact", "contact", "contacts", "point_of_contact"]:
+        for f in ("primary_contact", "contact", "contacts", "point_of_contact"):
             parsed = DataCleaner._parse_contact_obj(item.get(f))
             if parsed:
                 stack.append((parsed, 0))
@@ -828,8 +856,8 @@ class DataCleaner:
                     if isinstance(v, (dict, list)):
                         stack.append((v, d + 1))
 
-        ident = " - ".join([p for p in [name, title] if p and len(p) < 100])
-        methods = [m for m in [email, phone] if m]
+        ident = " - ".join([p for p in (name, title) if p and len(p) < 90])
+        methods = [m for m in (email, phone) if m]
         if ident and methods:
             return f"{ident} ({', '.join(methods)})"
         if ident:
@@ -849,19 +877,17 @@ class DataCleaner:
         t = cls.display_text(raw_text)
         if not t:
             return ""
-        # Remove raw URLs that clutter short Slack lines
         t = re.sub(r"https?://\S+", "", t)
 
-        # Split HigherGov's "Background ... Work Details - ..." format cleanly
         parts = cls._WORK_DETAILS_SPLIT_RE.split(t, maxsplit=1)
         bg = cls._LEADING_SECTION_RE.sub("", parts[0]).strip(" -•*:\t")
         if len(parts) > 1:
             wd = parts[1].strip(" -•*:\t")
             wd_first = re.split(r"\s+[-•*]\s+", wd, maxsplit=1)[0].strip()
-            if len(bg) >= 85:
+            if len(bg) >= 75:
                 t = bg
             elif bg and wd_first:
-                t = (bg.rstrip(".") + ". " + wd_first).strip()
+                t = f"{bg.rstrip('.')}. {wd_first}".strip()
             else:
                 t = bg or wd_first
         else:
@@ -869,7 +895,6 @@ class DataCleaner:
 
         t = cls._LEADING_SECTION_RE.sub("", t)
         t = cls._BOILERPLATE_PREFIX_RE.sub("", t)
-        # Collapse inline bullet lists (" - Item 1 - Item 2") into clean prose
         t = re.sub(r"\s*[-•*]\s+", " ", t)
         t = re.sub(r"\s+", " ", t).strip(" -•*:\t")
         if not t:
@@ -879,17 +904,15 @@ class DataCleaner:
         if sentences:
             chosen: List[str] = []
             for s in sentences:
-                if any(
-                    bp in s.lower()
-                    for bp in ("see attached", "refer to attached", "questions must be submitted")
-                ):
+                sl = s.lower()
+                if any(bp in sl for bp in ("see attached", "refer to attached", "questions must be submitted")):
                     continue
-                candidate = " ".join(chosen + [s])
+                cand = " ".join(chosen + [s])
                 if not chosen:
                     chosen.append(s)
                     if len(s) >= max_chars or len(chosen) >= max_sentences:
                         break
-                elif len(candidate) <= max_chars and len(chosen) < max_sentences:
+                elif len(cand) <= max_chars and len(chosen) < max_sentences:
                     chosen.append(s)
                 else:
                     break
@@ -904,15 +927,14 @@ class DataCleaner:
     @classmethod
     def clean_summary(cls, item: Dict[str, Any]) -> Optional[str]:
         title = cls.display_text(item.get("title")).lower()
-        max_chars = max(140, Config.MAX_SUMMARY_CHARS)
+        max_chars = max(120, Config.MAX_SUMMARY_CHARS)
         max_sents = max(1, Config.MAX_SUMMARY_SENTENCES)
 
-        priority_fields = [
+        for field in (
             "ai_summary", "summary_text", "short_description", "summary",
             "synopsis", "description_text", "description", "scope",
             "background", "overview",
-        ]
-        for field in priority_fields:
+        ):
             raw = item.get(field)
             if raw is None or isinstance(raw, (dict, list)) or not cls.is_valid(raw):
                 continue
@@ -966,9 +988,9 @@ class DataCleaner:
         if mn and mx:
             return mn if mn == mx else f"{mn} - {mx}"
         if mn:
-            return mn + "+"
+            return f"{mn}+"
         if mx:
-            return "Up to " + mx
+            return f"Up to {mx}"
 
         val = (
             item.get("estimated_value")
@@ -1013,26 +1035,39 @@ class DataCleaner:
 
 
 class ResilientHttpClient:
+    _QUOTA_TOKENS = (
+        "limit", "quota", "record", "10,000", "10000", "exceed",
+        "monthly", "usage", "allowance", "throttl", "maximum",
+    )
+
     def __init__(
         self,
         timeout: int = 25,
         max_file_size_mb: int = 50,
         file_timeout: int = 120,
-        max_calls: int = 900,
-        min_interval_sec: float = 0.65,
+        max_calls: int = 120,
+        max_records: int = 1200,
+        min_interval_sec: float = 0.5,
     ):
         self.timeout = timeout
         self.file_timeout = file_timeout
         self.max_file_size_mb = max_file_size_mb
         self.max_calls = max_calls
+        self.max_records = max_records
         self.min_interval_sec = max(0.0, min_interval_sec)
         self.last_hg_call_ts = 0.0
+
         self.calls = 0
+        self.records_fetched = 0
         self.auth_failed = False
+        self.auth_detail = ""
+        self.quota_exceeded = False
+        self.quota_detail = ""
         self.any_auth_succeeded = False
+        self._key_check_attempted = False
         self.failures_by_bucket: Dict[str, int] = {}
+
         self.session = requests.Session()
-        # Handle 429 explicitly with full rate-limit window sleep instead of rapid Retry exhaustion
         retry = Retry(
             total=2,
             backoff_factor=2,
@@ -1044,10 +1079,10 @@ class ResilientHttpClient:
         self.session.mount("https://", ad)
 
     def unhealthy(self, bucket: str = "default") -> bool:
-        return self.auth_failed or self.failures_by_bucket.get(bucket, 0) >= 6
+        return self.auth_failed or self.quota_exceeded or self.failures_by_bucket.get(bucket, 0) >= 5
 
     def budget_exhausted(self) -> bool:
-        return self.calls >= self.max_calls
+        return self.calls >= self.max_calls or self.records_fetched >= self.max_records
 
     @staticmethod
     def _is_highergov_host(url: str) -> bool:
@@ -1061,16 +1096,56 @@ class ResilientHttpClient:
                 time.sleep(self.min_interval_sec - elapsed)
             self.last_hg_call_ts = time.monotonic()
 
+    @staticmethod
+    def _extract_error_detail(r: requests.Response) -> str:
+        try:
+            body = r.json()
+            if isinstance(body, dict):
+                for k in ("detail", "message", "error", "non_field_errors"):
+                    v = body.get(k)
+                    if v:
+                        return _redact_secrets(DataCleaner.display_text(v))[:240]
+        except Exception:
+            pass
+        return _redact_secrets(DataCleaner.display_text(r.text))[:240]
+
+    def _verify_api_key_directly(self, api_key: str) -> bool:
+        if self._key_check_attempted or not api_key:
+            return self.any_auth_succeeded
+        self._key_check_attempted = True
+        self._pace_highergov("https://www.highergov.com/api-external/opportunity/")
+        self.calls += 1
+        try:
+            r = self.session.get(
+                "https://www.highergov.com/api-external/opportunity/",
+                params={"api_key": api_key, "page_number": "1", "page_size": "1"},
+                timeout=self.timeout,
+            )
+            if r.status_code == 200:
+                self.any_auth_succeeded = True
+                return True
+            detail = self._extract_error_detail(r)
+            dl = detail.lower()
+            if any(tok in dl for tok in self._QUOTA_TOKENS):
+                self.quota_exceeded = True
+                self.quota_detail = detail or f"HTTP {r.status_code} usage limit"
+                return True
+            if r.status_code in (401, 403):
+                self.auth_detail = detail or f"HTTP {r.status_code}"
+                return False
+        except requests.exceptions.RequestException:
+            return True
+        return True
+
     def get_json_with_status(
         self,
         url: str,
         params: Optional[Dict[str, Any]] = None,
         is_document_endpoint: bool = False,
-        is_probe: bool = False,
         is_pagination_page: bool = False,
         bucket: str = "default",
     ) -> Tuple[int, Any]:
-        for rl_attempt in range(4):
+        for rl_attempt in range(3):
             self._pace_highergov(url)
             self.calls += 1
             try:
@@ -1078,31 +1153,58 @@ class ResilientHttpClient:
                 status = r.status_code
 
                 if status == 429:
-                    raw_ra = r.headers.get("Retry-After") or r.headers.get("retry-after")
-                    try:
-                        wait = int(float(raw_ra)) + 1 if raw_ra else 15 * (rl_attempt + 1)
-                    except (TypeError, ValueError):
-                        wait = 15 * (rl_attempt + 1)
-                    wait = max(5, min(wait, 65))
-                    logger.warning("HigherGov rate limit (429); sleeping %ss before retry %s/3...", wait, rl_attempt + 1)
-                    time.sleep(wait)
-                    continue
-
-                if status == 401 and self._is_highergov_host(url):
-                    self.auth_failed = True
-                    logger.critical("HigherGov auth rejected (401). Check HIGHERGOV_API_KEY.")
+                    detail = self._extract_error_detail(r)
+                    if any(tok in detail.lower() for tok in ("month", "10,000", "10000", "quota", "plan")):
+                        self.quota_exceeded = True
+                        self.quota_detail = detail
+                        logger.critical("HigherGov monthly record quota reached (429): %s", detail)
+                        return status, {}
+                    if rl_attempt < 2:
+                        raw_ra = r.headers.get("Retry-After") or r.headers.get("retry-after")
+                        try:
+                            wait = int(float(raw_ra)) + 1 if raw_ra else 8 * (rl_attempt + 1)
+                        except (TypeError, ValueError):
+                            wait = 8 * (rl_attempt + 1)
+                        wait = max(2, min(wait, 45))
+                        logger.warning("HigherGov rate limit (429); waiting %ss...", wait)
+                        time.sleep(wait)
+                        continue
                     return status, {}
 
-                if status == 403 and self._is_highergov_host(url):
-                    if not self.any_auth_succeeded and not is_document_endpoint and not is_probe:
+                if status in (401, 403) and self._is_highergov_host(url):
+                    detail = self._extract_error_detail(r)
+                    dl = detail.lower()
+                    if any(tok in dl for tok in self._QUOTA_TOKENS):
+                        self.quota_exceeded = True
+                        self.quota_detail = detail or f"HTTP {status} monthly record quota reached"
+                        logger.critical("HigherGov API record limit reached (%s): %s", status, self.quota_detail)
+                        return status, {}
+
+                    if is_document_endpoint or self.any_auth_succeeded:
+                        logger.info(
+                            "HigherGov %s on restricted filter/resource [%s] (skipping): %s",
+                            status, bucket, detail or _redact_secrets(url.split("?")[0]),
+                        )
+                        if not is_document_endpoint:
+                            self.failures_by_bucket[bucket] = 5
+                        return status, {}
+
+                    if status == 401:
                         self.auth_failed = True
-                        logger.critical("HigherGov auth forbidden (403). Check HIGHERGOV_API_KEY.")
-                    else:
-                        logger.info("HigherGov 403 on optional filter/resource (skipping): %s", _redact_secrets(url.split("?")[0]))
+                        self.auth_detail = detail or "HTTP 401 Unauthorized"
+                        logger.critical("HigherGov API key rejected (401): %s", self.auth_detail)
+                        return status, {}
+
+                    api_key_val = (params or {}).get("api_key") or Config.HIGHERGOV_API_KEY
+                    if not self._verify_api_key_directly(str(api_key_val)):
+                        self.auth_failed = True
+                        logger.critical("HigherGov API key confirmed invalid/expired (403): %s", self.auth_detail)
+                    elif not self.quota_exceeded:
+                        logger.warning("Filter [%s] forbidden on current HigherGov plan (%s); disabling bucket.", bucket, detail)
+                        self.failures_by_bucket[bucket] = 5
                     return status, {}
 
-                # DRF returns 404 (or 400) on page > max_pages; treat as normal EOF without failure penalty
-                if (is_probe or is_pagination_page or is_document_endpoint) and status in (400, 404, 422):
+                if (is_pagination_page or is_document_endpoint) and status in (400, 404, 422):
                     return status, {}
 
                 r.raise_for_status()
@@ -1110,19 +1212,16 @@ class ResilientHttpClient:
                     self.any_auth_succeeded = True
 
                 d = r.json()
-                if not is_document_endpoint and not is_probe:
+                if not is_document_endpoint:
                     self.failures_by_bucket[bucket] = 0
                 return status, (d if isinstance(d, (dict, list)) else {})
             except (requests.exceptions.RequestException, ValueError) as e:
-                if not is_document_endpoint and not is_probe:
+                if not is_document_endpoint:
                     self.failures_by_bucket[bucket] = self.failures_by_bucket.get(bucket, 0) + 1
-                if not is_probe:
-                    logger.error(
-                        "HTTP GET failed [%s] for %s: %s",
-                        bucket,
-                        _redact_secrets(url.split("?")[0]),
-                        _redact_secrets(e),
-                    )
+                logger.error(
+                    "HTTP GET failed [%s] for %s: %s",
+                    bucket, _redact_secrets(url.split("?")[0]), _redact_secrets(e),
+                )
                 return 0, {}
         return 429, {}
 
@@ -1142,12 +1241,12 @@ class ResilientHttpClient:
             cap = self.max_file_size_mb * 1024 * 1024
             with self.session.get(url, params=params, stream=True, timeout=self.file_timeout) as r:
                 if r.status_code == 429:
-                    time.sleep(10)
+                    time.sleep(6)
                     return None
                 r.raise_for_status()
                 cl = r.headers.get("content-length")
                 if cl and cl.isdigit() and int(cl) > cap:
-                    logger.warning("File too large by header, skipping: %s", safe_url)
+                    logger.warning("File exceeds %sMB cap by header, linking instead: %s", self.max_file_size_mb, safe_url)
                     return None
                 chunks: List[bytes] = []
                 total = 0
@@ -1156,12 +1255,12 @@ class ResilientHttpClient:
                         continue
                     total += len(ch)
                     if total > cap:
-                        logger.warning("File exceeded cap mid-stream, aborting: %s", safe_url)
+                        logger.warning("File exceeded %sMB mid-stream, linking instead: %s", self.max_file_size_mb, safe_url)
                         return None
                     chunks.append(ch)
                 return b"".join(chunks) if chunks else None
         except (requests.exceptions.RequestException, ValueError) as e:
-            logger.warning("File download failed for %s: %s", safe_url, _redact_secrets(e))
+            logger.warning("File download skipped (%s), linking instead: %s", _redact_secrets(e), safe_url)
             return None
 
 
@@ -1178,14 +1277,10 @@ class HigherGovClient:
         "commonwealth of pennsylvania", "county", "township", "borough", "municipal",
     )
 
-    def __init__(self, http_client: ResilientHttpClient, api_key: str, page_size: int = 100):
+    def __init__(self, http_client: ResilientHttpClient, api_key: str, page_size: int = 50):
         self.http_client = http_client
         self.api_key = api_key
-        self.page_size_str: Optional[str] = str(max(20, min(100, page_size)))
-        self.page_param: str = "page_number"
-        self.sl_mode: str = "unified"
-        self.fed_mode: str = "unified"
-        self.date_filter_param: Optional[str] = None  # "captured_date" or "posted_date"
+        self.page_size = max(10, min(100, page_size))
 
     @staticmethod
     def _extract_results(d: Any) -> List[Dict[str, Any]]:
@@ -1199,29 +1294,26 @@ class HigherGovClient:
         return []
 
     @staticmethod
-    def _extract_next_url(d: Any) -> Tuple[Optional[str], bool]:
-        """Returns (next_url, has_explicit_pagination_field)."""
-        if not isinstance(d, dict):
-            return None, False
-        if "next" in d:
-            nxt = d.get("next")
-            return (nxt.strip() if isinstance(nxt, str) and nxt.strip() else None), True
-        links = d.get("links")
-        if isinstance(links, dict) and "next" in links:
-            ln = links.get("next")
-            return (ln.strip() if isinstance(ln, str) and ln.strip() else None), True
-        meta = d.get("meta")
-        if isinstance(meta, dict):
-            pag = meta.get("pagination")
-            if isinstance(pag, dict):
-                if "next" in pag:
-                    pn = pag.get("next")
-                    return (pn.strip() if isinstance(pn, str) and pn.strip() else None), True
-                cur_p = pag.get("page")
-                tot_p = pag.get("pages")
-                if isinstance(cur_p, int) and isinstance(tot_p, int):
-                    return None, (cur_p >= tot_p)
-        return None, False
+    def _has_more_pages(d: Any, current_page: int, count_on_page: int, page_size: int) -> Tuple[Optional[str], bool]:
+        if count_on_page == 0:
+            return None, True
+        if isinstance(d, dict):
+            num_pages = d.get("num_pages")
+            if isinstance(num_pages, int) and num_pages >= 1:
+                return None, (current_page >= num_pages)
+            if "next" in d:
+                nxt = d.get("next")
+                if isinstance(nxt, str) and nxt.strip():
+                    return nxt.strip(), False
+                return None, True
+            meta = d.get("meta")
+            if isinstance(meta, dict):
+                pag = meta.get("pagination")
+                if isinstance(pag, dict):
+                    tot = pag.get("pages") or pag.get("num_pages")
+                    if isinstance(tot, int) and tot >= 1:
+                        return None, (current_page >= tot)
+        return None, (count_on_page < page_size)
 
     @staticmethod
     def _top_sig(items: List[Dict[str, Any]]) -> Tuple[str, ...]:
@@ -1259,145 +1351,6 @@ class HigherGovClient:
             return "State/Local"
         return default_source
 
-    def _base_params(self, page: int) -> Dict[str, str]:
-        p: Dict[str, str] = {
-            "api_key": self.api_key,
-            self.page_param: str(page),
-        }
-        if self.page_size_str:
-            p["page_size"] = self.page_size_str
-        return p
-
-    @staticmethod
-    def _recent_weekday_str() -> str:
-        dt = datetime.now(EASTERN_TZ) - timedelta(days=1)
-        while dt.weekday() >= 5:  # Step back from Sat/Sun to Friday
-            dt -= timedelta(days=1)
-        return dt.strftime("%Y-%m-%d")
-
-    def init_feed_mode(self, sample_naics: str) -> None:
-        """Auto-detects HigherGov pagination param (`page_number` vs `page`), `source_type`, and `captured_date` support."""
-        p_base = self._base_params(1)
-        p_base["naics_code"] = sample_naics
-        status, d_base = self.http_client.get_json_with_status(self.OPPORTUNITY_URL, p_base, is_probe=True)
-        if self.http_client.auth_failed:
-            return
-        if status == 400 and self.page_size_str is not None:
-            self.page_size_str = None
-            p_base = self._base_params(1)
-            p_base["naics_code"] = sample_naics
-            status, d_base = self.http_client.get_json_with_status(self.OPPORTUNITY_URL, p_base, is_probe=True)
-        if status == 200:
-            self.http_client.any_auth_succeeded = True
-
-        base_items = self._extract_results(d_base)
-        base_sig = self._top_sig(base_items)
-
-        # 1. Detect exact pagination parameter from `next` link or Page 2 probe
-        nxt_url, _ = self._extract_next_url(d_base)
-        detected_param = None
-        if nxt_url:
-            qs = parse_qs(urlparse(nxt_url).query)
-            if "page_number" in qs:
-                detected_param = "page_number"
-            elif "page" in qs:
-                detected_param = "page"
-
-        if detected_param:
-            self.page_param = detected_param
-        elif base_items:
-            # Empirically verify page_number=2 vs page=2 returns distinct items
-            p2 = {"api_key": self.api_key, "naics_code": sample_naics, "page_number": "2"}
-            if self.page_size_str:
-                p2["page_size"] = self.page_size_str
-            st2, d2 = self.http_client.get_json_with_status(self.OPPORTUNITY_URL, p2, is_probe=True)
-            items2 = self._extract_results(d2)
-            if st2 == 200 and items2 and self._top_sig(items2) != base_sig:
-                self.page_param = "page_number"
-            else:
-                p2_alt = {"api_key": self.api_key, "naics_code": sample_naics, "page": "2"}
-                if self.page_size_str:
-                    p2_alt["page_size"] = self.page_size_str
-                st2a, d2a = self.http_client.get_json_with_status(self.OPPORTUNITY_URL, p2_alt, is_probe=True)
-                items2a = self._extract_results(d2a)
-                if st2a == 200 and items2a and self._top_sig(items2a) != base_sig:
-                    self.page_param = "page"
-
-        # 2. Probe Federal & SLED `source_type` filtering
-        sam_sig: Tuple[str, ...] = ()
-        sled_sig: Tuple[str, ...] = ()
-
-        if Config.HIGHERGOV_FED_SEARCH_ID:
-            pf = self._base_params(1)
-            pf["search_id"] = Config.HIGHERGOV_FED_SEARCH_ID
-            st_f, d_f = self.http_client.get_json_with_status(self.OPPORTUNITY_URL, pf, is_probe=True)
-            if st_f == 200 and self._extract_results(d_f):
-                self.fed_mode = "search_id"
-
-        if Config.HIGHERGOV_SL_SEARCH_ID:
-            ps = self._base_params(1)
-            ps["search_id"] = Config.HIGHERGOV_SL_SEARCH_ID
-            st_s, d_s = self.http_client.get_json_with_status(self.OPPORTUNITY_URL, ps, is_probe=True)
-            if st_s == 200 and self._extract_results(d_s):
-                self.sl_mode = "search_id"
-
-        if self.fed_mode != "search_id" or self.sl_mode != "search_id":
-            p_sam = self._base_params(1)
-            p_sam["naics_code"] = sample_naics
-            p_sam["source_type"] = "sam"
-            st_sam, d_sam = self.http_client.get_json_with_status(self.OPPORTUNITY_URL, p_sam, is_probe=True)
-            sam_items = self._extract_results(d_sam)
-            if st_sam == 200 and sam_items:
-                sam_sig = self._top_sig(sam_items)
-
-            p_sled = self._base_params(1)
-            p_sled["naics_code"] = sample_naics
-            p_sled["source_type"] = "sled"
-            st_sn, d_sn = self.http_client.get_json_with_status(self.OPPORTUNITY_URL, p_sled, is_probe=True)
-            sn_items = self._extract_results(d_sn)
-            if st_sn == 200 and sn_items:
-                sled_sig = self._top_sig(sn_items)
-
-            source_type_works = bool(sam_sig and sled_sig and sam_sig != sled_sig)
-            if not source_type_works and (sam_sig or sled_sig):
-                if sam_sig and sam_sig != base_sig:
-                    source_type_works = True
-                elif sled_sig and sled_sig != base_sig:
-                    source_type_works = True
-
-            if source_type_works:
-                if self.fed_mode != "search_id":
-                    self.fed_mode = "naics_sam" if sam_sig else "naics_all"
-                if self.sl_mode != "search_id":
-                    self.sl_mode = "naics_sled" if sled_sig else "unified"
-            else:
-                if self.fed_mode != "search_id":
-                    self.fed_mode = "unified"
-                if self.sl_mode != "search_id":
-                    self.sl_mode = "unified"
-
-        # 3. Probe `captured_date` / `posted_date` to harvest SLED tenders that have NO NAICS code
-        probe_day = self._recent_weekday_str()
-        for df_param in ("captured_date", "posted_date"):
-            p_dt = self._base_params(1)
-            p_dt[df_param] = probe_day
-            if self.sl_mode == "naics_sled":
-                p_dt["source_type"] = "sled"
-            st_dt, d_dt = self.http_client.get_json_with_status(self.OPPORTUNITY_URL, p_dt, is_probe=True)
-            dt_items = self._extract_results(d_dt)
-            if st_dt == 200 and dt_items and self._top_sig(dt_items) != base_sig:
-                self.date_filter_param = df_param
-                break
-
-        logger.info(
-            "Feed configured: SL=%s | FED=%s | page_param=%s | page_size=%s | date_harvester=%s",
-            self.sl_mode,
-            self.fed_mode,
-            self.page_param,
-            self.page_size_str or "default",
-            self.date_filter_param or "off",
-        )
-
     def fetch_page(
         self,
         page: int,
@@ -1405,10 +1358,9 @@ class HigherGovClient:
         naics: Optional[str] = None,
         source_type: Optional[str] = None,
         search_id: Optional[str] = None,
-        date_filter: Optional[Tuple[str, str]] = None,
+        captured_date: Optional[str] = None,
         next_url: Optional[str] = None,
     ) -> Tuple[List[Dict[str, Any]], Optional[str], bool]:
-        """Returns (items, next_url, reached_eof)."""
         if self.http_client.unhealthy(bucket) or self.http_client.budget_exhausted():
             return [], None, False
 
@@ -1419,35 +1371,43 @@ class HigherGovClient:
                 next_url, params=params, is_pagination_page=(page > 1), bucket=bucket
             )
         else:
-            params = self._base_params(page)
+            params: Dict[str, str] = {
+                "api_key": self.api_key,
+                "page_number": str(page),
+                "page_size": str(self.page_size),
+                "ordering": "-captured_date",
+            }
             if naics:
                 params["naics_code"] = naics
             if source_type:
                 params["source_type"] = source_type
             if search_id:
                 params["search_id"] = search_id
-            if date_filter:
-                params[date_filter[0]] = date_filter[1]
+            if captured_date:
+                params["captured_date"] = captured_date
+
             status, d = self.http_client.get_json_with_status(
                 self.OPPORTUNITY_URL, params=params, is_pagination_page=(page > 1), bucket=bucket
             )
+            if status == 400 and page == 1 and "ordering" in params:
+                params.pop("ordering", None)
+                status, d = self.http_client.get_json_with_status(
+                    self.OPPORTUNITY_URL, params=params, is_pagination_page=False, bucket=bucket
+                )
 
         if status in (400, 404, 422):
             return [], None, True
-        if status == 0 or status == 429:
+        if status in (0, 401, 403, 429):
             return [], None, False
 
         res = self._extract_results(d)
+        self.http_client.records_fetched += len(res)
         for it in res:
             it["_page"] = page
-        nxt, explicit_pag = self._extract_next_url(d)
-        if not res:
-            return [], None, True
-        reached_eof = (explicit_pag and nxt is None)
+        nxt, reached_eof = self._has_more_pages(d, page, len(res), self.page_size)
         return res, nxt, reached_eof
 
     def enrich_description_if_needed(self, item: Dict[str, Any]) -> None:
-        """Fetches description_path lazily ONLY for accepted tenders missing an inline summary."""
         if DataCleaner.clean_summary(item):
             return
         dp = item.get("description_path")
@@ -1471,17 +1431,16 @@ class HigherGovClient:
             return
         _, d = self.http_client.get_json_with_status(url, params=pr, is_document_endpoint=True, bucket="desc")
         if isinstance(d, dict):
-            for k in ("description_text", "description", "summary", "ai_summary", "text"):
-                if d.get(k) and isinstance(d.get(k), str):
+            for k in ("ai_summary", "description_text", "description", "summary", "text"):
+                if isinstance(d.get(k), str) and d[k].strip():
                     item[k] = d[k]
-                    break
-            else:
-                res = self._extract_results(d)
-                if res and isinstance(res[0], dict):
-                    for k in ("description_text", "description", "summary", "text"):
-                        if res[0].get(k) and isinstance(res[0].get(k), str):
-                            item[k] = res[0][k]
-                            break
+                    return
+            res = self._extract_results(d)
+            if res and isinstance(res[0], dict):
+                for k in ("ai_summary", "description_text", "description", "summary", "text"):
+                    if isinstance(res[0].get(k), str) and res[0][k].strip():
+                        item[k] = res[0][k]
+                        return
 
     def fetch_documents(self, item: Dict[str, Any]) -> List[Dict[str, Any]]:
         dp = item.get("document_path")
@@ -1507,6 +1466,7 @@ class HigherGovClient:
             d = self._extract_results(d_raw)
             if d:
                 return d
+
         oid = (
             item.get("opportunity_id")
             or item.get("opportunity_key")
@@ -1524,7 +1484,8 @@ class HigherGovClient:
             d = self._extract_results(d_raw)
             if d:
                 return d
-        for k in ["documents", "attachments", "files"]:
+
+        for k in ("documents", "attachments", "files"):
             v = item.get(k)
             if isinstance(v, list) and v:
                 return [x for x in v if isinstance(x, dict)]
@@ -1541,6 +1502,7 @@ class SlackService:
         api_key: str,
         max_docs: int,
         include_extras: bool,
+        include_match_reason: bool,
         timeout: int = 120,
     ):
         self.client = WebClient(token=token, timeout=timeout)
@@ -1550,9 +1512,12 @@ class SlackService:
         self.api_key = api_key
         self.max_docs = max_docs
         self.include_extras = include_extras
+        self.include_match_reason = include_match_reason
+        self._recent_auth_alert_seen = False
 
-    def recent_topic_set(self) -> Set[str]:
+    def load_channel_memory(self) -> Set[str]:
         topics: Set[str] = set()
+        now_ts = time.time()
         cursor = None
         for _ in range(3):
             kw: Dict[str, Any] = {"channel": self.channel_id, "limit": 200}
@@ -1563,15 +1528,36 @@ class SlackService:
                 break
             for msg in res.get("messages", []):
                 text = msg.get("text") or ""
+                try:
+                    msg_ts = float(msg.get("ts") or 0.0)
+                except (TypeError, ValueError):
+                    msg_ts = 0.0
+                if "HigherGov API key" in text and (now_ts - msg_ts) < 86400:
+                    self._recent_auth_alert_seen = True
                 if text.startswith("Topic : "):
-                    topic_text = text.split(" | ")[0][len("Topic : "):].strip()
-                    n = DataCleaner.normalize_text(topic_text)
-                    if len(n) >= 30:
-                        topics.add(n[:160])
+                    segments = [seg.strip() for seg in text.split(" | ")]
+                    topic_raw = segments[0][len("Topic : "):].strip()
+                    n_full = DataCleaner.normalize_text(topic_raw)
+                    if len(n_full) >= 24:
+                        topics.add(n_full[:160])
+                    if " — " in topic_raw:
+                        agency_part, title_part = topic_raw.split(" — ", 1)
+                        n_title = DataCleaner.normalize_text(title_part)
+                        if len(n_title) >= 24:
+                            topics.add(n_title[:160])
+                        for seg in segments[1:]:
+                            if seg.startswith("Solicitation ID : "):
+                                sol_val = seg[len("Solicitation ID : "):].strip()
+                                sol_key = DataCleaner.normalize_text(f"sol:{agency_part}:{sol_val}")
+                                if len(sol_key) >= 12:
+                                    topics.add(sol_key)
             cursor = (res.get("response_metadata") or {}).get("next_cursor")
             if not cursor:
                 break
         return topics
+
+    def has_recent_auth_alert(self) -> bool:
+        return self._recent_auth_alert_seen
 
     def _call_with_retry(self, func: Callable[..., Any], log_perm_warn: bool = False, **kw: Any) -> Any:
         for attempt in range(3):
@@ -1599,26 +1585,26 @@ class SlackService:
                     continue
                 if log_perm_warn:
                     logger.warning(
-                        "Channel history unavailable (ensure channels:history/groups:history): %s",
+                        "Channel history unavailable (grant channels:history / groups:history): %s",
                         _redact_secrets(e),
                     )
                 else:
-                    logger.error("Slack call failed permanently: %s", _redact_secrets(e))
+                    logger.error("Slack API call failed permanently: %s", _redact_secrets(e))
                 return None
             except (SlackRequestError, TimeoutError, OSError) as e:
                 if attempt < 2:
                     wait = 3 * (attempt + 1)
-                    logger.warning("Slack network/timeout error; retrying in %ss: %s", wait, _redact_secrets(e))
+                    logger.warning("Slack network timeout; retrying in %ss: %s", wait, _redact_secrets(e))
                     time.sleep(wait)
                     continue
-                logger.error("Slack call timed out permanently: %s", _redact_secrets(e))
+                logger.error("Slack network call timed out permanently: %s", _redact_secrets(e))
                 return None
             except Exception as e:
                 logger.error("Unexpected Slack error: %s", _redact_secrets(e))
                 return None
         return None
 
-    def _safe_message(self, text: str, thread_ts: Optional[str] = None, unfurl: bool = True) -> Optional[str]:
+    def _safe_message(self, text: str, thread_ts: Optional[str] = None, unfurl: bool = False) -> Optional[str]:
         kw: Dict[str, Any] = {
             "channel": self.channel_id,
             "text": text,
@@ -1654,53 +1640,53 @@ class SlackService:
         esc = DataCleaner.escape_for_slack
         cap = self._cap
 
-        # Ensure accepted items without inline summary pull description_path if available
         hg_client.enrich_description_if_needed(item)
 
         title = DataCleaner.display_text(item.get("title")) or "Tender Opportunity"
-        display_title = title[:260] + ("..." if len(title) > 260 else "")
+        display_title = title[:250] + ("..." if len(title) > 250 else "")
         agency = cap(DataCleaner.clean_agency(item), 110)
         summary = DataCleaner.clean_summary(item)
         location = cap(DataCleaner.clean_location(item), 110)
         contact = cap(DataCleaner.clean_contact(item), 150)
+        budget = cap(DataCleaner.clean_est_value(item), 60)
         due = DataCleaner.clean_due_date(item)
         sol = cap(DataCleaner.clean_solicitation_id(item), 60)
-        est_val = cap(DataCleaner.clean_est_value(item), 60)
         nt_raw = DataCleaner.notice_type_text(item)
         nt = nt_raw.upper() if DataCleaner.is_valid(nt_raw) else None
         extras = DataCleaner.get_enrichment_data(item)
 
-        topic_part = f"Topic : {esc(agency)} — {esc(display_title)}" if agency else f"Topic : {esc(display_title)}"
-        tail: List[str] = []
-        if location:
-            tail.append("Location : " + esc(location))
-        if contact:
-            tail.append("Contact: " + esc(contact))
-        if due:
-            tail.append("Due Date : " + esc(due))
-        if self.include_extras:
-            if sol:
-                tail.append("Solicitation ID : " + esc(sol))
-            if nt:
-                tail.append("Type : " + esc(cap(nt, 50)))
-            if est_val:
-                tail.append("Est. Value : " + esc(est_val))
-            if "Set-Aside" in extras:
-                tail.append("Set-Aside : " + esc(cap(extras["Set-Aside"], 60)))
-            if "Category" in extras:
-                tail.append("Category : " + esc(cap(extras["Category"], 75)))
-        if relevance_reasons:
-            tail.append("Match : " + esc(cap("; ".join(relevance_reasons[:4]), 190)))
-
-        parts = [topic_part]
+        parts: List[str] = [
+            f"Topic : {esc(agency)} — {esc(display_title)}" if agency else f"Topic : {esc(display_title)}"
+        ]
         if summary:
             parts.append("Summary : " + esc(summary))
-        parts.extend(tail)
+        if location:
+            parts.append("Location : " + esc(location))
+        if contact:
+            parts.append("Contact: " + esc(contact))
+        if budget:
+            parts.append("AI Estimated Budget : " + esc(budget))
+        if due:
+            parts.append("Due Date : " + esc(due))
+        if self.include_extras:
+            if sol:
+                parts.append("Solicitation ID : " + esc(sol))
+            if nt:
+                parts.append("Type : " + esc(cap(nt, 50)))
+            if "Set-Aside" in extras:
+                parts.append("Set-Aside : " + esc(cap(extras["Set-Aside"], 60)))
+            if "Category" in extras:
+                parts.append("Category : " + esc(cap(extras["Category"], 75)))
+        if self.include_match_reason and relevance_reasons:
+            clean_reasons = [r for r in relevance_reasons if "undisclosed" not in r.lower()]
+            if clean_reasons:
+                parts.append("Match : " + esc(cap("; ".join(clean_reasons[:4]), 180)))
+
         text = " | ".join(parts)
         if len(text) > 3900:
             text = re.sub(r"&[a-zA-Z]*$", "", text[:3897]) + "..."
 
-        parent_ts = self._safe_message(text)
+        parent_ts = self._safe_message(text, unfurl=False)
         if not parent_ts:
             return False
         if on_main_posted:
@@ -1756,12 +1742,8 @@ class RelevanceScorer:
         r"\b(?:" + "|".join(re.escape(p) for p in sorted(Config.SOFTWARE_DELIVERY, key=len, reverse=True)) + r")\b",
         re.I,
     )
-    _GOODS_RE = re.compile(
-        r"\b(?:" + "|".join(re.escape(p) for p in sorted(Config.GOODS_TERMS, key=len, reverse=True)) + r")\b",
-        re.I,
-    )
-    _ADVISORY_RE = re.compile(
-        r"\b(?:" + "|".join(re.escape(p) for p in sorted(Config.ADVISORY_TERMS, key=len, reverse=True)) + r")\b",
+    _PURE_GOODS_RE = re.compile(
+        r"\b(?:" + "|".join(re.escape(p) for p in sorted(Config.PURE_GOODS_TERMS, key=len, reverse=True)) + r")\b",
         re.I,
     )
     _SKIP_NOTICE_RE = re.compile(
@@ -1770,6 +1752,10 @@ class RelevanceScorer:
     )
     _SKIP_NOTICE_TYPE_ONLY_RE = re.compile(
         r"\b(?:" + "|".join(re.escape(k) for k in sorted(Config.SKIP_NOTICE_TYPE_ONLY, key=len, reverse=True)) + r")\b",
+        re.I,
+    )
+    _OVERRIDE_CITY_RE = re.compile(
+        r"\b(?:" + "|".join(re.escape(k) for k in sorted(Config.CITY_OVERRIDES.keys(), key=len, reverse=True)) + r")\b",
         re.I,
     )
 
@@ -1789,7 +1775,7 @@ class RelevanceScorer:
     }
     _NON_TARGET_FULL = {
         "alabama", "alaska", "arizona", "arkansas", "california", "colorado", "connecticut",
-        "delaware", "district of columbia", "florida", "georgia", "hawaii", "idaho",
+        "delaware", "district of columbia", "d.c.", "florida", "georgia", "hawaii", "idaho",
         "illinois", "indiana", "iowa", "kansas", "kentucky", "louisiana", "maine",
         "maryland", "massachusetts", "michigan", "minnesota", "mississippi", "missouri",
         "montana", "nebraska", "nevada", "new hampshire", "new mexico", "north carolina",
@@ -1804,7 +1790,6 @@ class RelevanceScorer:
     _NON_TARGET_ABBR_TAIL_RE = re.compile(
         r"(?:,\s*|\s+)(?:" + "|".join(sorted(s.upper() for s in _NON_TARGET_ABBR)) + r")(?:\s+\d{5}(?:-\d{4})?)?\s*$"
     )
-
     _COUNTRY_TOKENS = {"usa", "us", "u.s.", "u.s.a.", "united states", "united states of america"}
     _CITY_RE: Dict[str, re.Pattern] = {}
     _CANONICAL_CITY: Dict[str, str] = {c.lower(): c for c in Config.CITY_STATE}
@@ -1863,16 +1848,16 @@ class RelevanceScorer:
 
     @staticmethod
     def _text(item: Dict[str, Any]) -> str:
-        fields = [
+        fields = (
             "title", "ai_summary", "summary_text", "short_description",
             "description_text", "description", "synopsis", "summary",
             "scope", "background", "overview",
+        )
+        parts = [
+            DataCleaner.display_text(item.get(f))
+            for f in fields
+            if item.get(f) and not isinstance(item.get(f), (dict, list))
         ]
-        parts = []
-        for f in fields:
-            v = item.get(f)
-            if v and not isinstance(v, (dict, list)):
-                parts.append(DataCleaner.display_text(v))
         cat = DataCleaner.get_enrichment_data(item).get("Category")
         if cat:
             parts.append(cat)
@@ -1894,64 +1879,89 @@ class RelevanceScorer:
     def wosb_reject(item: Dict[str, Any]) -> bool:
         sa = DataCleaner.set_aside_text(item).lower()
         title = DataCleaner.display_text(item.get("title")).lower()
-        return any(w in sa or w in title for w in Config.WOSB_TOKENS)
+        return any(w in sa or w in title for w in Config.HARD_EXCLUDE_WOSB)
 
-    @staticmethod
-    def delivery_core(item: Dict[str, Any]) -> bool:
+    @classmethod
+    def scope_gate(cls, item: Dict[str, Any], queried_naics: Optional[str] = None) -> Tuple[bool, int, str]:
         title = DataCleaner.display_text(item.get("title"))
-        if RelevanceScorer._TITLE_DELIVERY_RE.search(title):
-            return True
-        return bool(RelevanceScorer._SOFTWARE_DELIVERY_RE.search(RelevanceScorer._text(item)))
+        text = cls._text(item)
+        item_naics = set(DataCleaner.get_item_naics(item))
+        if queried_naics and not item_naics:
+            item_naics.add(queried_naics)
 
-    @staticmethod
-    def goods_dominated(item: Dict[str, Any]) -> bool:
-        title = DataCleaner.display_text(item.get("title"))
-        text = RelevanceScorer._text(item)
-        goods_hits = len(set(m.group(0).lower() for m in RelevanceScorer._GOODS_RE.finditer(text)))
-        service_hits = len(set(m.group(0).lower() for m in RelevanceScorer._SOFTWARE_DELIVERY_RE.finditer(text)))
-        title_goods = bool(RelevanceScorer._GOODS_RE.search(title))
-        title_services = bool(
-            RelevanceScorer._TITLE_DELIVERY_RE.search(title)
-            or RelevanceScorer._SOFTWARE_DELIVERY_RE.search(title)
-        )
-        naics = set(DataCleaner.get_item_naics(item))
-        tier3 = bool(naics & Config.TIER3_GOODS_NAICS)
-        if (title_goods and not title_services) or (tier3 and service_hits == 0 and not title_services):
-            return True
-        return goods_hits > (service_hits + 1) and not title_services
+        has_title_sw = bool(cls._TITLE_DELIVERY_RE.search(title) or cls._SOFTWARE_DELIVERY_RE.search(title))
+        has_text_sw = has_title_sw or bool(cls._SOFTWARE_DELIVERY_RE.search(text))
+        has_title_goods = bool(cls._PURE_GOODS_RE.search(title))
 
-    @staticmethod
-    def advisory_only(item: Dict[str, Any]) -> bool:
-        title = DataCleaner.display_text(item.get("title"))
-        return bool(RelevanceScorer._ADVISORY_RE.search(title)) and not RelevanceScorer.delivery_core(item)
+        if has_title_goods and not has_title_sw:
+            return False, 0, "Hardware/commodity procurement"
+        if (item_naics & Config.TIER3_GOODS_NAICS) and not has_text_sw:
+            return False, 0, "Tier-3 hardware NAICS without software"
 
-    @staticmethod
-    def location_state(loc: str) -> Optional[str]:
+        matched_whitelist = item_naics & Config.ALLOWED_NAICS
+        if matched_whitelist:
+            is_tier1 = bool(matched_whitelist & Config.TIER1_NAICS)
+            pts = 48 if (is_tier1 and has_text_sw) else (44 if is_tier1 else 40)
+            return True, pts, "Whitelisted NAICS"
+
+        if has_text_sw:
+            return True, (45 if has_title_sw else 38), "Software/IT scope"
+
+        return False, 0, "Outside NAICS & software scope"
+
+    @classmethod
+    def location_state(cls, loc: str) -> Optional[str]:
         if not loc:
             return None
+        m_ov = cls._OVERRIDE_CITY_RE.search(loc)
+        if m_ov:
+            ov_state = Config.CITY_OVERRIDES.get(m_ov.group(0).lower())
+            parts = [p.strip() for p in loc.split(",") if p.strip()]
+            for part in reversed(parts):
+                cleaned = re.sub(r"\b\d{5}(?:-\d{4})?\b", "", part.lower())
+                cleaned = re.sub(r"\s+", " ", cleaned).strip(" .-")
+                if not cleaned or cleaned in cls._COUNTRY_TOKENS:
+                    continue
+                if cleaned in cls._NON_TARGET_ABBR or cleaned in cls._NON_TARGET_FULL:
+                    return None
+                if cleaned in cls._STATE_MAP:
+                    return cls._STATE_MAP[cleaned]
+            return ov_state
+
         parts = [p.strip() for p in loc.split(",") if p.strip()]
         for part in reversed(parts):
             cleaned = re.sub(r"\b\d{5}(?:-\d{4})?\b", "", part.lower())
             cleaned = re.sub(r"\s+", " ", cleaned).strip(" .-")
-            if not cleaned or cleaned in RelevanceScorer._COUNTRY_TOKENS:
+            if not cleaned or cleaned in cls._COUNTRY_TOKENS:
                 continue
-            if cleaned in RelevanceScorer._STATE_MAP:
-                return RelevanceScorer._STATE_MAP[cleaned]
+            if cleaned in cls._NON_TARGET_ABBR or cleaned in cls._NON_TARGET_FULL:
+                return None
+            if cleaned in cls._STATE_MAP:
+                return cls._STATE_MAP[cleaned]
             m_tail = re.search(r"(?:^|\s)([a-z]{2})$", cleaned)
-            if m_tail and m_tail.group(1) in RelevanceScorer._STATE_MAP:
-                return RelevanceScorer._STATE_MAP[m_tail.group(1)]
+            if m_tail:
+                code = m_tail.group(1)
+                if code in cls._NON_TARGET_ABBR:
+                    return None
+                if code in cls._STATE_MAP:
+                    return cls._STATE_MAP[code]
         return None
 
     @classmethod
     def _has_non_target_state(cls, loc: str) -> bool:
-        if cls._NON_TARGET_FULL_RE.search(loc):
+        if not loc:
+            return False
+        scrubbed = cls._OVERRIDE_CITY_RE.sub("", loc)
+        if cls._NON_TARGET_FULL_RE.search(scrubbed):
             return True
-        parts = [p.strip() for p in loc.split(",") if p.strip()]
+        parts = [p.strip() for p in scrubbed.split(",") if p.strip()]
         for part in reversed(parts):
             raw_no_zip = re.sub(r"\b\d{5}(?:-\d{4})?\b", "", part).strip()
             low = raw_no_zip.lower().strip(" .-")
             if not low or low in cls._COUNTRY_TOKENS:
                 continue
+            if low in cls._STATE_MAP:
+                return False
             if low in cls._NON_TARGET_ABBR and not raw_no_zip.endswith("."):
                 return True
             if cls._NON_TARGET_ABBR_TAIL_RE.search(raw_no_zip):
@@ -1960,20 +1970,27 @@ class RelevanceScorer:
 
     @classmethod
     def geo_gate(cls, item: Dict[str, Any], source: str = "Federal") -> Tuple[bool, int, Optional[str]]:
-        """NY/NJ/PA gate (+ remote-eligible Federal SaaS/cloud). Returns (passes, points, reason)."""
         loc = DataCleaner.clean_location(item) or ""
         agency = DataCleaner.clean_agency(item) or ""
         title = DataCleaner.display_text(item.get("title"))
         text = cls._text(item)
-        is_remote = any(r in text for r in Config.REMOTE_TERMS) or any(
-            r in loc.lower() for r in Config.REMOTE_TERMS
-        )
+        is_remote = any(r in text for r in Config.REMOTE_TERMS) or any(r in loc.lower() for r in Config.REMOTE_TERMS)
 
         cls._init_city_regex()
         norm_loc = re.sub(r"\bmt\.\s*", "mount ", loc.lower())
-        agency_title_blob = re.sub(r"\bmt\.\s*", "mount ", f"{agency} {title}")
+        agency_title = re.sub(r"\bmt\.\s*", "mount ", f"{agency} {title}")
 
-        # 1. Explicit target state in location
+        m_ov = cls._OVERRIDE_CITY_RE.search(loc) or cls._OVERRIDE_CITY_RE.search(agency_title)
+        if m_ov and not cls._has_non_target_state(loc):
+            ov_city = m_ov.group(0).title()
+            ov_st = Config.CITY_OVERRIDES[m_ov.group(0).lower()]
+            return True, 25, f"Priority city: {ov_city} ({ov_st})"
+
+        if loc and cls._has_non_target_state(loc):
+            if source == "Federal" and Config.ALLOW_REMOTE_FEDERAL and is_remote:
+                return True, 12, "Remote Federal"
+            return False, 0, "Out-of-target geography"
+
         st = cls.location_state(loc)
         if not st:
             m_full = cls._TARGET_FULL_RE.search(loc)
@@ -1985,113 +2002,79 @@ class RelevanceScorer:
                     st = m_up.group(0).upper()
 
         if st:
-            for check_st in (st, "NY", "NJ", "PA"):
+            cre = cls._CITY_RE.get(st)
+            if cre:
+                mm = cre.search(norm_loc) or cre.search(agency_title.lower())
+                if mm:
+                    city = cls._CANONICAL_CITY.get(mm.group(0).lower(), mm.group(0).title())
+                    return True, 25, f"Priority city: {city}"
+            return True, 20, f"Target state {st}"
+
+        if not cls._NON_TARGET_FULL_RE.search(agency_title):
+            m_ag = cls._TARGET_FULL_RE.search(agency_title)
+            if m_ag:
+                ag_st = cls._STATE_MAP[m_ag.group(0).lower()]
+                return True, 20, f"Target state {ag_st}"
+            for check_st in ("NY", "NJ", "PA"):
                 cre = cls._CITY_RE.get(check_st)
                 if cre:
-                    mm = cre.search(norm_loc) or cre.search(agency_title_blob.lower())
+                    mm = cre.search(norm_loc) or cre.search(agency_title.lower())
                     if mm:
                         city = cls._CANONICAL_CITY.get(mm.group(0).lower(), mm.group(0).title())
-                        return True, Config.W_GEO, f"Priority city: {city}"
-            return True, 13, f"Target state {st}"
+                        return True, 24, f"Priority city: {city}"
 
-        # 2. If location has a confirmed non-target state:
-        if loc and cls._has_non_target_state(loc):
-            if source == "Federal" and Config.ALLOW_REMOTE_FEDERAL and is_remote:
-                return True, 9, "Remote-eligible Federal"
-            return False, 0, "Out-of-target geography"
-
-        # 3. Location is blank / "USA": check agency & title for NY/NJ/PA state or priority city!
-        m_ag_full = cls._TARGET_FULL_RE.search(agency_title_blob)
-        if m_ag_full:
-            ag_st = cls._STATE_MAP[m_ag_full.group(0).lower()]
-            cre = cls._CITY_RE.get(ag_st)
-            if cre:
-                mm = cre.search(agency_title_blob.lower())
-                if mm:
-                    city = cls._CANONICAL_CITY.get(mm.group(0).lower(), mm.group(0).title())
-                    return True, Config.W_GEO, f"Priority city: {city}"
-            return True, 13, f"Target state {ag_st}"
-
-        for check_st in ("NY", "NJ", "PA"):
-            cre = cls._CITY_RE.get(check_st)
-            if cre:
-                mm = cre.search(norm_loc) or cre.search(agency_title_blob.lower())
-                if mm:
-                    city = cls._CANONICAL_CITY.get(mm.group(0).lower(), mm.group(0).title())
-                    return True, Config.W_GEO, f"Priority city: {city}"
-
-        return True, (10 if is_remote else 7), ("Remote / Nationwide" if is_remote else "Location undisclosed")
+        return True, (14 if is_remote else 10), ("Remote" if is_remote else None)
 
     @staticmethod
-    def budget_band(item: Dict[str, Any]) -> Tuple[int, bool, Optional[str]]:
-        f = DataCleaner._fmt_money
+    def budget_match(item: Dict[str, Any]) -> Tuple[bool, int, Optional[str]]:
+        ceiling_cap = Config.MAX_BUDGET * Config.CEILING_FACTOR
 
-        # 1. Explicit agency-disclosed budget fields
-        exp_mn = RelevanceScorer._parse_num(
+        mn = RelevanceScorer._parse_num(
             item.get("estimated_value_min")
             or item.get("estimated_value_low")
             or item.get("award_amount_min")
             or item.get("budget_min")
+            or item.get("val_est_low")
         )
-        exp_mx = RelevanceScorer._parse_num(
+        mx = RelevanceScorer._parse_num(
             item.get("estimated_value_max")
             or item.get("estimated_value_high")
             or item.get("award_amount_max")
             or item.get("budget_max")
+            or item.get("val_est_high")
         )
         single = None
-        if exp_mn is None and exp_mx is None:
+        if mn is None and mx is None:
             single = RelevanceScorer._parse_num(
                 item.get("estimated_value")
+                or item.get("val_est")
                 or item.get("award_amount")
                 or item.get("value")
                 or item.get("potential_value")
                 or item.get("budget")
             )
 
+        if single is None and mn is None and mx is None:
+            return True, 8, None
+
         if single is not None:
-            if Config.MIN_BUDGET <= single <= Config.MAX_BUDGET:
-                return Config.W_SIZE, False, f"Value {f(single)} core band"
-            if Config.MAX_BUDGET < single <= Config.STRETCH_MAX:
-                return 4, False, f"Value {f(single)} stretch band"
-            return 0, True, f"Value {f(single)} out of band"
+            if single < Config.MIN_BUDGET or single > ceiling_cap or single > Config.HARD_MAX_CEILING:
+                return False, 0, "Budget out of band"
+            return True, (15 if single <= Config.MAX_BUDGET else 10), "Budget fit"
 
-        if exp_mn is not None or exp_mx is not None:
-            if exp_mx is not None and exp_mx < Config.MIN_BUDGET:
-                return 0, True, "Ceiling below min budget"
-            if exp_mn is not None and exp_mn > Config.STRETCH_MAX:
-                return 0, True, "Floor above stretch max"
-            if exp_mx is not None and exp_mx > 5_000_000 and (exp_mn is None or exp_mn < Config.MIN_BUDGET):
-                return 0, True, "Large IDIQ out of band"
-            if (exp_mn or Config.MIN_BUDGET) <= Config.MAX_BUDGET and (exp_mx or Config.MAX_BUDGET) >= Config.MIN_BUDGET:
-                return Config.W_SIZE, False, "Budget overlaps core"
-            return 4, False, "Budget overlaps stretch"
+        if mx is not None and mx < Config.MIN_BUDGET:
+            return False, 0, "Budget below minimum"
+        if mx is not None and mx > Config.HARD_MAX_CEILING:
+            return False, 0, "Mega-contract above hard ceiling"
+        if mn is not None and mn > ceiling_cap:
+            return False, 0, "Budget floor above ceiling band"
+        if mx is not None and mx > ceiling_cap and (mn is None or mn > Config.MAX_BUDGET):
+            return False, 0, "Ceiling above task-order factor"
 
-        # 2. HigherGov AI-estimated value range (`val_est_low`, `val_est_high`, `val_est`)
-        ai_mn = RelevanceScorer._parse_num(item.get("val_est_low"))
-        ai_mx = RelevanceScorer._parse_num(item.get("val_est_high"))
-        ai_single = RelevanceScorer._parse_num(item.get("val_est")) if (ai_mn is None and ai_mx is None) else None
-
-        if ai_single is not None:
-            ai_mn = ai_mx = ai_single
-
-        if ai_mn is None and ai_mx is None:
-            return 3, False, None
-
-        if ai_mx is not None and ai_mx < Config.MIN_BUDGET:
-            return 0, True, "Est. ceiling below $10k"
-        if ai_mn is not None and ai_mn > Config.AI_EST_HARD_FLOOR_MAX:
-            return 0, True, "Est. floor above $2M enterprise cap"
-        if ai_mx is not None and ai_mx > 15_000_000 and (ai_mn is None or ai_mn > Config.STRETCH_MAX):
-            return 0, True, "Est. mega-IDIQ"
-
-        low = ai_mn if ai_mn is not None else Config.MIN_BUDGET
-        high = ai_mx if ai_mx is not None else low
-        if low <= Config.MAX_BUDGET and high >= Config.MIN_BUDGET:
-            return Config.W_SIZE, False, "Est. overlaps core"
-        if low <= Config.STRETCH_MAX and high >= Config.MIN_BUDGET:
-            return 4, False, "Est. overlaps stretch"
-        return 2, False, "Est. multi-year range"
+        low = mn if mn is not None else Config.MIN_BUDGET
+        if low <= Config.MAX_BUDGET:
+            return True, 15, "Budget band fit"
+        return True, 10, "Stretch ceiling fit"
 
     @staticmethod
     def is_within_deadline_window(item: Dict[str, Any]) -> bool:
@@ -2103,207 +2086,183 @@ class RelevanceScorer:
             return True
         return (dt - datetime.now(timezone.utc)).days <= Config.MAX_DAYS_UNTIL_DEADLINE
 
-    @staticmethod
-    def weighted_score(item: Dict[str, Any], source: str = "Federal") -> Tuple[int, List[str], bool]:
-        reasons: List[str] = []
-        if not RelevanceScorer.delivery_core(item):
-            return 0, ["No software-delivery core"], True
-        if RelevanceScorer.goods_dominated(item):
-            return 0, ["Goods/hardware-dominated"], True
-        if RelevanceScorer.advisory_only(item):
-            return 0, ["Advisory/workforce-only"], True
+    @classmethod
+    def evaluate(
+        cls,
+        item: Dict[str, Any],
+        source: str,
+        queried_naics: Optional[str] = None,
+    ) -> Tuple[bool, int, List[str], str]:
+        scope_ok, scope_pts, scope_reason = cls.scope_gate(item, queried_naics=queried_naics)
+        if not scope_ok:
+            return False, 0, [scope_reason], "scope_rejected"
 
-        text = RelevanceScorer._text(item)
-        title = DataCleaner.display_text(item.get("title"))
-        title_low = title.lower()
-
-        mixed_hits = (
-            len(set(m.group(0).lower() for m in RelevanceScorer._GOODS_RE.finditer(text)))
-            + len(set(m.group(0).lower() for m in RelevanceScorer._ADVISORY_RE.finditer(text)))
-        )
-        mixed = mixed_hits >= 3
-        scope = 38 if mixed else Config.W_SCOPE
-        reasons.append("Software delivery" + (" (mixed)" if mixed else ""))
-
-        item_naics = set(DataCleaner.get_item_naics(item))
-        sys_text_hits = sum(1 for s in Config.SYSTEM_NOUNS if s in text)
-        if any(s in title_low for s in Config.SYSTEM_NOUNS) or sys_text_hits >= 2:
-            comp = Config.W_COMP  # 35
-            reasons.append("Niche system scope")
-        elif (
-            RelevanceScorer._TITLE_DELIVERY_RE.search(title)
-            or any(r in text for r in Config.REMOTE_TERMS)
-            or bool(item_naics & Config.TIER1_NAICS)
-        ):
-            comp = 27
-            reasons.append("Core software/remote fit")
-        else:
-            comp = 21
-
-        geo_ok, geo, geo_reason = RelevanceScorer.geo_gate(item, source=source)
+        geo_ok, geo_pts, geo_reason = cls.geo_gate(item, source=source)
         if not geo_ok:
-            return 0, [geo_reason or "Out-of-target geography"], True
+            return False, 0, [geo_reason or "Out-of-target geography"], "geo_rejected"
+
+        b_ok, b_pts, b_reason = cls.budget_match(item)
+        if not b_ok:
+            return False, 0, [b_reason or "Budget out of band"], "budget_rejected"
+
+        reasons = [scope_reason]
         if geo_reason:
             reasons.append(geo_reason)
-
-        size_pts, size_hard, size_reason = RelevanceScorer.budget_band(item)
-        if size_hard:
-            return 0, [size_reason or "Value out of band"], True
-        if size_reason:
-            reasons.append(size_reason)
-
-        total = min(100, scope + comp + geo + size_pts)
-        return total, reasons, False
+        if b_reason:
+            reasons.append(b_reason)
+        score = min(100, scope_pts + geo_pts + b_pts)
+        return True, score, reasons, ""
 
 
-def _build_stream_plan(config: Config, hg: HigherGovClient) -> List[Dict[str, Any]]:
-    """
-    Interleaves:
-      1) Daily `captured_date` / `posted_date` SLED streams (catches non-NAICS NY/NJ/PA municipal RFPs)
-      2) Tier-1 NAICS SLED & Federal streams
-      3) Tier-2 NAICS SLED & Federal streams
-    """
-    today_et = datetime.now(EASTERN_TZ).date()
+def _build_stream_plan(config: Config) -> List[Dict[str, Any]]:
+    streams: List[Dict[str, Any]] = []
+
+    if config.HIGHERGOV_SEARCH_ID and not (config.HIGHERGOV_SL_SEARCH_ID or config.HIGHERGOV_FED_SEARCH_ID):
+        streams.append({
+            "stream_key": f"{config.EVAL_POLICY}:UNIFIED_SEARCH:{config.HIGHERGOV_SEARCH_ID}",
+            "bucket": "search_unified",
+            "default_source": "State/Local",
+            "dynamic_source": True,
+            "naics": None,
+            "source_type": None,
+            "search_id": config.HIGHERGOV_SEARCH_ID,
+            "captured_date": None,
+            "permanent_eof": False,
+            "fallback_only": False,
+            "max_pages": config.MAX_PAGES_TO_FETCH,
+        })
+        return streams
+
     tier1 = [c for c in config.NAICS_CODES if c in config.TIER1_NAICS]
     tier2 = [c for c in config.NAICS_CODES if c not in config.TIER1_NAICS]
     ordered_naics = tier1 + tier2
 
-    date_streams: List[Dict[str, Any]] = []
-    if hg.date_filter_param and config.DATE_LOOKBACK_DAYS > 0:
-        df_key = hg.date_filter_param
-        st_val = "sled" if hg.sl_mode == "naics_sled" else None
-        for d_off in range(config.DATE_LOOKBACK_DAYS):
-            day = today_et - timedelta(days=d_off)
-            day_s = day.strftime("%Y-%m-%d")
-            # Past days older than 2 days don't get newly captured items for that historical capture date
-            is_historical_day = (df_key == "captured_date" and d_off >= 2)
-            date_streams.append({
-                "stream_key": f"{config.EVAL_POLICY}:DATE:{st_val or 'ALL'}:{df_key}:{day_s}",
-                "bucket": "date_sled",
-                "default_source": "State/Local" if st_val == "sled" else "Federal",
-                "dynamic_source": st_val is None,
-                "naics": None,
-                "source_type": st_val,
-                "search_id": None,
-                "date_filter": (df_key, day_s),
-                "permanent_eof": is_historical_day,
-                "max_pages": config.MAX_DATE_STREAM_PAGES,
-            })
-
-    if hg.sl_mode == "unified" and hg.fed_mode == "unified":
-        naics_streams: List[Dict[str, Any]] = []
-        for naics in ordered_naics:
-            naics_streams.append({
-                "stream_key": f"{config.EVAL_POLICY}:UNIFIED:{naics}",
-                "bucket": "unified",
-                "default_source": "Federal",
-                "dynamic_source": True,
-                "naics": naics,
-                "source_type": None,
-                "search_id": None,
-                "date_filter": None,
-                "permanent_eof": False,
-                "max_pages": config.MAX_PAGES_TO_FETCH,
-            })
-        out: List[Dict[str, Any]] = []
-        for idx in range(max(len(date_streams), len(naics_streams))):
-            if idx < len(date_streams):
-                out.append(date_streams[idx])
-            if idx < len(naics_streams):
-                out.append(naics_streams[idx])
-        return out
-
     sl_streams: List[Dict[str, Any]] = []
     fed_streams: List[Dict[str, Any]] = []
 
-    if hg.sl_mode == "search_id":
+    if config.HIGHERGOV_SL_SEARCH_ID:
         sl_streams.append({
-            "stream_key": f"{config.EVAL_POLICY}:SL:SEARCH:{config.HIGHERGOV_SL_SEARCH_ID}",
-            "bucket": "sled",
+            "stream_key": f"{config.EVAL_POLICY}:SL_SEARCH:{config.HIGHERGOV_SL_SEARCH_ID}",
+            "bucket": "sled_search",
             "default_source": "State/Local",
             "dynamic_source": False,
             "naics": None,
-            "source_type": None,
+            "source_type": "sled",
             "search_id": config.HIGHERGOV_SL_SEARCH_ID,
-            "date_filter": None,
+            "captured_date": None,
             "permanent_eof": False,
-            "max_pages": config.MAX_PAGES_TO_FETCH * 2,
+            "fallback_only": False,
+            "max_pages": config.MAX_PAGES_TO_FETCH,
         })
     else:
+        today_et = datetime.now(EASTERN_TZ).date()
+        for d_off in range(max(0, config.DATE_LOOKBACK_DAYS)):
+            day_s = (today_et - timedelta(days=d_off)).strftime("%Y-%m-%d")
+            sl_streams.append({
+                "stream_key": f"{config.EVAL_POLICY}:SL_DATE:{day_s}",
+                "bucket": "sled",
+                "default_source": "State/Local",
+                "dynamic_source": False,
+                "naics": None,
+                "source_type": "sled",
+                "search_id": None,
+                "captured_date": day_s,
+                "permanent_eof": d_off >= 2,
+                "fallback_only": False,
+                "max_pages": 8,
+            })
         for naics in ordered_naics:
             sl_streams.append({
-                "stream_key": f"{config.EVAL_POLICY}:SL:{naics}",
+                "stream_key": f"{config.EVAL_POLICY}:SL_NAICS:{naics}",
                 "bucket": "sled",
                 "default_source": "State/Local",
                 "dynamic_source": False,
                 "naics": naics,
-                "source_type": "sled" if hg.sl_mode == "naics_sled" else None,
+                "source_type": "sled",
                 "search_id": None,
-                "date_filter": None,
+                "captured_date": None,
                 "permanent_eof": False,
+                "fallback_only": False,
                 "max_pages": config.MAX_PAGES_TO_FETCH,
             })
 
-    if hg.fed_mode == "search_id":
+    if config.HIGHERGOV_FED_SEARCH_ID:
         fed_streams.append({
-            "stream_key": f"{config.EVAL_POLICY}:FED:SEARCH:{config.HIGHERGOV_FED_SEARCH_ID}",
-            "bucket": "fed",
+            "stream_key": f"{config.EVAL_POLICY}:FED_SEARCH:{config.HIGHERGOV_FED_SEARCH_ID}",
+            "bucket": "fed_search",
             "default_source": "Federal",
             "dynamic_source": False,
             "naics": None,
-            "source_type": None,
+            "source_type": "sam",
             "search_id": config.HIGHERGOV_FED_SEARCH_ID,
-            "date_filter": None,
+            "captured_date": None,
             "permanent_eof": False,
-            "max_pages": config.MAX_PAGES_TO_FETCH * 2,
+            "fallback_only": False,
+            "max_pages": config.MAX_PAGES_TO_FETCH,
         })
     else:
-        st_param = "sam" if hg.fed_mode == "naics_sam" else None
         for naics in ordered_naics:
             fed_streams.append({
-                "stream_key": f"{config.EVAL_POLICY}:FED:{st_param or 'ALL'}:{naics}",
+                "stream_key": f"{config.EVAL_POLICY}:FED_NAICS:{naics}",
                 "bucket": "fed",
                 "default_source": "Federal",
-                "dynamic_source": st_param is None,
+                "dynamic_source": False,
                 "naics": naics,
-                "source_type": st_param,
+                "source_type": "sam",
                 "search_id": None,
-                "date_filter": None,
+                "captured_date": None,
                 "permanent_eof": False,
+                "fallback_only": False,
                 "max_pages": config.MAX_PAGES_TO_FETCH,
             })
 
-    streams: List[Dict[str, Any]] = []
-    max_len = max(len(date_streams), len(sl_streams), len(fed_streams))
-    for idx in range(max_len):
-        if idx < len(date_streams):
-            streams.append(date_streams[idx])
-        if idx < len(sl_streams):
-            streams.append(sl_streams[idx])
-        if idx < len(fed_streams):
-            streams.append(fed_streams[idx])
+    si = fi = 0
+    while si < len(sl_streams) or fi < len(fed_streams):
+        for _ in range(3):
+            if si < len(sl_streams):
+                streams.append(sl_streams[si])
+                si += 1
+        if fi < len(fed_streams):
+            streams.append(fed_streams[fi])
+            fi += 1
+
+    for naics in ordered_naics:
+        streams.append({
+            "stream_key": f"{config.EVAL_POLICY}:UNIFIED_FALLBACK:{naics}",
+            "bucket": "unified_fallback",
+            "default_source": "Federal",
+            "dynamic_source": True,
+            "naics": naics,
+            "source_type": None,
+            "search_id": None,
+            "captured_date": None,
+            "permanent_eof": False,
+            "fallback_only": True,
+            "max_pages": config.MAX_PAGES_TO_FETCH,
+        })
     return streams
 
 
 def main() -> None:
-    logger.info("=== BUILD %s START ===", BUILD_TAG)
+    logger.info("=== TENDER COLLECTION BOT %s START ===", BUILD_TAG)
     config = Config()
     if not config.HIGHERGOV_API_KEY or not config.SLACK_BOT_TOKEN or not config.SLACK_CHANNEL_ID:
         logger.error("Missing required env vars: HIGHERGOV_API_KEY, SLACK_BOT_TOKEN, SLACK_CHANNEL_ID")
         return
-    if not config.NAICS_CODES:
-        logger.error("No NAICS codes configured.")
+    if not config.NAICS_CODES and not (
+        config.HIGHERGOV_SEARCH_ID or config.HIGHERGOV_SL_SEARCH_ID or config.HIGHERGOV_FED_SEARCH_ID
+    ):
+        logger.error("Configure NAICS_CODES or HIGHERGOV_SEARCH_ID.")
         return
 
     n = config.MAX_TENDERS_PER_RUN
     sl_cap = max(1, round(n * config.STATE_LOCAL_RATIO))
     fed_cap = max(0, n - sl_cap)
     logger.info(
-        "Quota: total=%s (State/Local=%s, Federal=%s) | value $%s-$%s (max $%s) | "
-        "min fit %s (reserve %s) | window %sd | summary <=%sch | policy %s",
-        n, sl_cap, fed_cap, config.MIN_BUDGET, config.MAX_BUDGET, config.STRETCH_MAX,
-        config.MIN_RELEVANCE_SCORE, config.RESERVE_MIN_SCORE if config.ALLOW_RESERVE_FILL else "off",
-        config.MAX_DAYS_UNTIL_DEADLINE, config.MAX_SUMMARY_CHARS, config.EVAL_POLICY,
+        "Target: %s tenders (State/Local=%s, Federal=%s) | budget $%s-$%s (ceiling x%s) | "
+        "window <=%sd | record cap %s/run | policy %s",
+        n, sl_cap, fed_cap, config.MIN_BUDGET, config.MAX_BUDGET, config.CEILING_FACTOR,
+        config.MAX_DAYS_UNTIL_DEADLINE, config.MAX_RECORDS_PER_RUN, config.EVAL_POLICY,
     )
 
     http_client: Optional[ResilientHttpClient] = None
@@ -2312,10 +2271,9 @@ def main() -> None:
     posted = {"State/Local": 0, "Federal": 0}
     stats = {
         "pages_fetched": 0,
-        "items_inspected": 0,
+        "records_fetched": 0,
         "posted": 0,
         "backfill_posted": 0,
-        "reserve_posted": 0,
         "duplicate_skipped": 0,
         "previously_decided": 0,
         "slack_duplicate_skipped": 0,
@@ -2323,9 +2281,9 @@ def main() -> None:
         "deadline_too_far": 0,
         "notice_skipped": 0,
         "wosb_rejected": 0,
+        "scope_rejected": 0,
         "geo_rejected": 0,
-        "hard_rejected": 0,
-        "low_fit_skipped": 0,
+        "budget_rejected": 0,
         "unidentifiable": 0,
     }
     abort = False
@@ -2336,40 +2294,35 @@ def main() -> None:
             max_file_size_mb=config.MAX_FILE_SIZE_MB,
             file_timeout=config.FILE_TIMEOUT,
             max_calls=config.MAX_API_CALLS,
+            max_records=config.MAX_RECORDS_PER_RUN,
             min_interval_sec=config.MIN_API_INTERVAL_SEC,
         )
         state_store = StateStore(config.STATE_DB_PATH)
         hg = HigherGovClient(http_client, config.HIGHERGOV_API_KEY, page_size=config.PAGE_SIZE)
         slack = SlackService(
-            config.SLACK_BOT_TOKEN,
-            config.SLACK_CHANNEL_ID,
-            config.SENDER_NAME,
-            http_client,
-            config.HIGHERGOV_API_KEY,
-            config.MAX_DOCS_PER_TENDER,
-            config.INCLUDE_EXTRA_FIELDS,
+            token=config.SLACK_BOT_TOKEN,
+            channel_id=config.SLACK_CHANNEL_ID,
+            sender_name=config.SENDER_NAME,
+            http_client=http_client,
+            api_key=config.HIGHERGOV_API_KEY,
+            max_docs=config.MAX_DOCS_PER_TENDER,
+            include_extras=config.INCLUDE_EXTRA_FIELDS,
+            include_match_reason=config.INCLUDE_MATCH_REASON,
             timeout=config.SLACK_TIMEOUT,
         )
 
         known = state_store.count()
-        logger.info("State loaded: %s known entries.", known)
+        logger.info("State DB loaded: %s tracked IDs.", known)
         if known == 0:
-            logger.warning("State DB EMPTY. If not first run, ensure seen_ids.db is persisted.")
-        slack_topics = slack.recent_topic_set()
-        logger.info("Channel memory loaded: %s recent topics.", len(slack_topics))
+            logger.warning("State DB is empty (first run or cache miss; Slack channel memory remains active).")
+        slack_topics = slack.load_channel_memory()
+        logger.info("Slack channel memory loaded: %s recent fingerprints.", len(slack_topics))
 
-        hg.init_feed_mode(config.NAICS_CODES[0])
-        if http_client.auth_failed:
-            abort = True
-
-        streams = _build_stream_plan(config, hg) if not abort else []
-        logger.info("Stream plan ready: %s interleaved streams.", len(streams))
-
+        streams = _build_stream_plan(config)
         seen_in_run: Set[str] = set()
         queued_in_run: Set[str] = set()
         exhausted_streams: Set[str] = set()
 
-        # Per-stream runtime pagination state across waves
         stream_queues: Dict[str, List[int]] = {}
         stream_next_urls: Dict[Tuple[str, int], str] = {}
         stream_page1_sigs: Dict[str, Tuple[str, ...]] = {}
@@ -2385,11 +2338,9 @@ def main() -> None:
                 stream_queues[skey] = [1]
             else:
                 cur = state_store.get_cursor(skey)
-                pages = [1] + [p for p in range(max(2, cur), st["max_pages"] + 1)]
-                stream_queues[skey] = pages
+                stream_queues[skey] = [1] + list(range(max(2, cur), st["max_pages"] + 1))
 
-        capped_overflow: List[Tuple[int, str, Dict[str, Any], List[str], List[str], List[str]]] = []
-        reserve_pool: List[Tuple[int, str, Dict[str, Any], List[str], List[str], List[str]]] = []
+        overflow_pool: List[Tuple[int, str, Dict[str, Any], List[str], List[str], List[str]]] = []
 
         def _deliver_candidate(
             item: Dict[str, Any],
@@ -2398,7 +2349,7 @@ def main() -> None:
             reasons: List[str],
             cands: List[str],
             variants: List[str],
-            tag: str,
+            is_backfill: bool,
         ) -> bool:
             nonlocal collected
             link = DataCleaner.build_highergov_url(item)
@@ -2410,118 +2361,122 @@ def main() -> None:
                     state_store.mark_seen(c, checkpoint=True)
                     committed["done"] = True
 
-            badge = f"Fit {score}/100" + (" (reserve)" if tag == "reserve" else "")
             if slack.post_tender(
-                item,
-                link,
-                hg,
+                item=item,
+                highergov_link=link,
+                hg_client=hg,
                 on_main_posted=_commit,
-                relevance_reasons=[badge] + reasons,
+                relevance_reasons=[f"Fit {score}/100"] + reasons,
             ):
                 _commit()
                 slack_topics.update(variants)
                 collected += 1
                 posted[source] += 1
                 stats["posted"] += 1
-                if tag == "backfill":
+                if is_backfill:
                     stats["backfill_posted"] += 1
-                elif tag == "reserve":
-                    stats["reserve_posted"] += 1
                 logger.info(
-                    "Posted [%s%s] (%s/%s) fit %s/100: %s",
+                    "Collected [%s%s] (%s/%s): %s",
                     source,
-                    f" - {tag}" if tag != "primary" else "",
+                    " - backfill" if is_backfill else "",
                     collected,
                     n,
-                    score,
-                    DataCleaner.display_text(item.get("title"))[:65],
+                    DataCleaner.display_text(item.get("title"))[:70],
                 )
                 return True
             return False
 
-        def _drain_queue(
-            queue: List[Tuple[int, str, Dict[str, Any], List[str], List[str], List[str]]],
-            source_caps: Dict[str, int],
-            tag: str,
-        ) -> None:
+        def _drain_overflow(source_caps: Dict[str, int], is_backfill: bool) -> None:
             nonlocal collected
-            if not queue or collected >= n:
+            if not overflow_pool or collected >= n:
                 return
-            # Prefer explicit NY/NJ/PA target geography & State/Local first, then highest fit score
-            def _rank(entry: Tuple[int, str, Dict[str, Any], List[str], List[str], List[str]]) -> Tuple[int, int, int]:
-                sc, src, _, rs, _, _ = entry
-                is_local_geo = 1 if any("Priority city" in r or "Target state" in r for r in rs) else 0
-                is_sl = 1 if src == "State/Local" else 0
-                return (is_local_geo, is_sl, sc)
-
-            queue.sort(key=_rank, reverse=True)
+            overflow_pool.sort(
+                key=lambda e: (
+                    1 if any("Priority city" in r or "Target state" in r for r in e[3]) else 0,
+                    1 if e[1] == "State/Local" else 0,
+                    e[0],
+                ),
+                reverse=True,
+            )
             remaining: List[Tuple[int, str, Dict[str, Any], List[str], List[str], List[str]]] = []
-            for entry in queue:
+            for entry in overflow_pool:
                 score, src, item, reasons, cands, variants = entry
                 if collected >= n or posted[src] >= source_caps[src]:
                     remaining.append(entry)
                     continue
                 if any(c in seen_in_run for c in cands) or (variants and any(v in slack_topics for v in variants)):
                     continue
-                _deliver_candidate(item, src, score, reasons, cands, variants, tag)
-            queue[:] = remaining
+                _deliver_candidate(item, src, score, reasons, cands, variants, is_backfill)
+            overflow_pool[:] = remaining
 
-        def _run_wave_pass(source_caps: Dict[str, int], pass_label: str) -> None:
-            """Scans streams breadth-first in waves of PAGES_PER_WAVE pages per stream."""
+        def _run_wave_pass(source_caps: Dict[str, int], is_backfill: bool) -> None:
             nonlocal collected, abort
             made_progress = True
             while made_progress and not abort and collected < n:
                 made_progress = False
+                primary_buckets_dead = (
+                    http_client.unhealthy("sled") and http_client.unhealthy("fed")
+                )
+
                 for st in streams:
                     if abort or collected >= n:
                         break
+                    if http_client.auth_failed or http_client.quota_exceeded:
+                        abort = True
+                        break
+                    if st["fallback_only"] and not primary_buckets_dead:
+                        continue
+
                     skey = st["stream_key"]
                     bucket = st["bucket"]
-                    if skey in exhausted_streams:
+                    if skey in exhausted_streams or http_client.unhealthy(bucket):
                         continue
                     p_queue = stream_queues.get(skey)
                     if not p_queue:
                         exhausted_streams.add(skey)
                         continue
-                    if not st["dynamic_source"]:
-                        fixed_src = st["default_source"]
-                        if posted[fixed_src] >= source_caps[fixed_src]:
-                            continue
-                    if http_client.unhealthy(bucket):
+                    if not st["dynamic_source"] and posted[st["default_source"]] >= source_caps[st["default_source"]]:
                         continue
                     if http_client.budget_exhausted():
-                        logger.warning("API call budget (%s) reached; wrapping up.", config.MAX_API_CALLS)
+                        logger.info(
+                            "Run record/call cap reached (%s records, %s calls); preserving monthly quota.",
+                            http_client.records_fetched, http_client.calls,
+                        )
                         abort = True
                         break
 
                     exh_id = DataCleaner.get_exhausted_id(skey, permanent=st["permanent_eof"])
-                    pages_this_turn = 0
+                    pages_this_wave = 0
                     consec_db_dup = 0
 
-                    while p_queue and pages_this_turn < config.PAGES_PER_WAVE:
+                    while p_queue and pages_this_wave < config.PAGES_PER_WAVE:
                         if abort or collected >= n:
                             break
                         if not st["dynamic_source"] and posted[st["default_source"]] >= source_caps[st["default_source"]]:
                             break
                         if http_client.unhealthy(bucket) or http_client.budget_exhausted():
-                            if http_client.budget_exhausted():
+                            if http_client.auth_failed or http_client.quota_exceeded or http_client.budget_exhausted():
                                 abort = True
                             break
 
                         page = p_queue[0]
-                        nxt_override = stream_next_urls.get((skey, page))
                         items, nxt_url, reached_eof = hg.fetch_page(
                             page=page,
                             bucket=bucket,
                             naics=st["naics"],
                             source_type=st["source_type"],
                             search_id=st["search_id"],
-                            date_filter=st["date_filter"],
-                            next_url=nxt_override,
+                            captured_date=st["captured_date"],
+                            next_url=stream_next_urls.get((skey, page)),
                         )
-                        pages_this_turn += 1
+                        if http_client.auth_failed or http_client.quota_exceeded:
+                            abort = True
+                            break
+
+                        pages_this_wave += 1
                         made_progress = True
                         stats["pages_fetched"] += 1
+                        stats["records_fetched"] = http_client.records_fetched
 
                         if nxt_url:
                             stream_next_urls[(skey, page + 1)] = nxt_url
@@ -2539,7 +2494,6 @@ def main() -> None:
                         if page == 1:
                             stream_page1_sigs[skey] = cur_sig
                         elif cur_sig and cur_sig == stream_page1_sigs.get(skey):
-                            # Defensive guard: pagination repeated Page 1 -> stop stream cleanly
                             stream_queues[skey] = []
                             exhausted_streams.add(skey)
                             break
@@ -2548,7 +2502,6 @@ def main() -> None:
                         broke_mid_page = False
 
                         for item in items:
-                            stats["items_inspected"] += 1
                             if collected >= n or abort:
                                 broke_mid_page = True
                                 break
@@ -2602,8 +2555,20 @@ def main() -> None:
 
                                 if DataCleaner.is_expired(item):
                                     stats["expired_skipped"] += 1
-                                    seen_in_run.add(eval_id)
-                                    state_store.mark_seen([eval_id])
+                                    seen_in_run.update(cands)
+                                    state_store.mark_seen(cands)
+                                    continue
+
+                                if RelevanceScorer.notice_skip(item):
+                                    stats["notice_skipped"] += 1
+                                    seen_in_run.update(cands)
+                                    state_store.mark_seen(cands)
+                                    continue
+
+                                if RelevanceScorer.wosb_reject(item):
+                                    stats["wosb_rejected"] += 1
+                                    seen_in_run.update(cands)
+                                    state_store.mark_seen(cands)
                                     continue
 
                                 if not RelevanceScorer.is_within_deadline_window(item):
@@ -2612,51 +2577,23 @@ def main() -> None:
                                     state_store.mark_seen([window_id])
                                     continue
 
-                                if RelevanceScorer.notice_skip(item):
-                                    stats["notice_skipped"] += 1
+                                ok, score, reasons, rej_cat = RelevanceScorer.evaluate(
+                                    item, source=item_source, queried_naics=st["naics"]
+                                )
+                                if not ok:
+                                    stats[rej_cat] = stats.get(rej_cat, 0) + 1
                                     seen_in_run.add(eval_id)
                                     state_store.mark_seen([eval_id])
                                     continue
 
-                                if RelevanceScorer.wosb_reject(item):
-                                    stats["wosb_rejected"] += 1
-                                    seen_in_run.add(eval_id)
-                                    state_store.mark_seen([eval_id])
-                                    continue
-
-                                geo_ok, _, _ = RelevanceScorer.geo_gate(item, source=item_source)
-                                if not geo_ok:
-                                    stats["geo_rejected"] += 1
-                                    seen_in_run.add(eval_id)
-                                    state_store.mark_seen([eval_id])
-                                    continue
-
-                                score, reasons, hard = RelevanceScorer.weighted_score(item, source=item_source)
-                                if hard:
-                                    stats["hard_rejected"] += 1
-                                    seen_in_run.add(eval_id)
-                                    state_store.mark_seen([eval_id])
-                                    continue
-
-                                if score < config.MIN_RELEVANCE_SCORE:
-                                    if config.ALLOW_RESERVE_FILL and score >= config.RESERVE_MIN_SCORE:
-                                        queued_in_run.update(cands)
-                                        reserve_pool.append((score, item_source, item, reasons, cands, variants))
-                                    else:
-                                        stats["low_fit_skipped"] += 1
-                                        seen_in_run.add(eval_id)
-                                        state_store.mark_seen([eval_id])
-                                    continue
-
-                                # Qualifying tender (score >= MIN_RELEVANCE_SCORE)
                                 if posted[item_source] >= source_caps[item_source]:
                                     queued_in_run.update(cands)
-                                    capped_overflow.append((score, item_source, item, reasons, cands, variants))
+                                    overflow_pool.append((score, item_source, item, reasons, cands, variants))
                                     continue
 
-                                _deliver_candidate(item, item_source, score, reasons, cands, variants, pass_label)
+                                _deliver_candidate(item, item_source, score, reasons, cands, variants, is_backfill)
                             except Exception as e:
-                                logger.error("Item processing failed (skipping): %s", _redact_secrets(e))
+                                logger.error("Item processing error (skipping): %s", _redact_secrets(e))
                                 continue
 
                         if broke_mid_page:
@@ -2666,7 +2603,6 @@ def main() -> None:
                                 p_queue.pop(0)
                             break
 
-                        # Finished entire page cleanly
                         p_queue.pop(0)
                         if reached_eof or page >= st["max_pages"]:
                             state_store.set_cursor(skey, 2)
@@ -2685,59 +2621,52 @@ def main() -> None:
                             else:
                                 stream_empty_streaks[skey] = 0
 
-        # Pass 1: Primary target split (16 State/Local + 4 Federal)
-        if not abort:
-            _run_wave_pass({"State/Local": sl_cap, "Federal": fed_cap}, "primary")
+        _run_wave_pass({"State/Local": sl_cap, "Federal": fed_cap}, is_backfill=False)
 
-        # Pass 2: Backfill remaining slots up to 20 from overflow buffer + deeper waves
-        if not abort and collected < n:
-            logger.info("Backfill pass to fill %s remaining slot(s)...", n - collected)
+        if collected < n and not http_client.auth_failed and not http_client.quota_exceeded:
             full_caps = {"State/Local": n, "Federal": n}
-            _drain_queue(capped_overflow, full_caps, "backfill")
-            if collected < n:
-                _run_wave_pass(full_caps, "backfill")
-                _drain_queue(capped_overflow, full_caps, "backfill")
+            _drain_overflow(full_caps, is_backfill=True)
+            if collected < n and not abort:
+                logger.info("Cross-fill backfill scanning for %s remaining slot(s)...", n - collected)
+                _run_wave_pass(full_caps, is_backfill=True)
+                _drain_overflow(full_caps, is_backfill=True)
 
-        # Pass 3: Reserve top-up (hard-gate-passing tenders scoring >= RESERVE_MIN_SCORE)
-        if collected < n and config.ALLOW_RESERVE_FILL and reserve_pool:
-            logger.info(
-                "Reserve fill pass (%s hard-gate candidates >= %s pts) for %s remaining slot(s)...",
-                len(reserve_pool),
-                config.RESERVE_MIN_SCORE,
-                n - collected,
-            )
-            _drain_queue(reserve_pool, {"State/Local": n, "Federal": n}, "reserve")
-
-        logger.info("Run complete. Stats: %s", stats)
+        stats["records_fetched"] = http_client.records_fetched
+        logger.info("Collection complete. Stats: %s", stats)
         logger.info(
-            "Source split: State/Local=%s Federal=%s (Total=%s/%s) | Pages=%s | Items=%s | API calls=%s",
-            posted["State/Local"],
-            posted["Federal"],
-            collected,
-            n,
-            stats["pages_fetched"],
-            stats["items_inspected"],
-            http_client.calls,
+            "Collected: %s/%s (State/Local=%s, Federal=%s) | Pages=%s | Records=%s/%s | HTTP calls=%s",
+            collected, n, posted["State/Local"], posted["Federal"],
+            stats["pages_fetched"], http_client.records_fetched,
+            config.MAX_RECORDS_PER_RUN, http_client.calls,
         )
 
-        if http_client.auth_failed:
-            link = (
-                SlackService._safe_slack_url(config.GITHUB_REPO_URL + "/settings/secrets/actions/HIGHERGOV_API_KEY")
-                if config.GITHUB_REPO_URL
-                else "GitHub repo -> Settings -> Secrets and variables -> Actions -> HIGHERGOV_API_KEY"
+        if http_client.quota_exceeded:
+            logger.critical(
+                "HigherGov monthly record limit reached (%s). Key is valid; collection paused until quota resets or limit is raised.",
+                http_client.quota_detail,
             )
-            slack._safe_message(
-                "CRITICAL: HigherGov API key EXPIRED or INVALID - collection stopped.\n"
-                "1) Get your new key from HigherGov\n2) Update it here: "
-                + link
-                + "\n3) Re-run this workflow.",
-                unfurl=False,
-            )
-            logger.critical("Expired-key alert posted to Slack.")
+        elif http_client.auth_failed and config.ALERT_ON_AUTH_FAILURE:
+            today_s = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            alert_id = f"alert:{today_s}:highergov_auth"
+            if state_store.is_seen_any([alert_id]) or slack.has_recent_auth_alert():
+                logger.warning("Auth failure already alerted within last 24h; suppressing duplicate Slack alert.")
+            else:
+                link = (
+                    SlackService._safe_slack_url(f"{config.GITHUB_REPO_URL}/settings/secrets/actions/HIGHERGOV_API_KEY")
+                    if config.GITHUB_REPO_URL
+                    else "GitHub repo -> Settings -> Secrets and variables -> Actions -> HIGHERGOV_API_KEY"
+                )
+                detail_note = f" ({DataCleaner.escape_for_slack(http_client.auth_detail)})" if http_client.auth_detail else ""
+                state_store.mark_seen([alert_id], checkpoint=True)
+                slack._safe_message(
+                    f"HigherGov API key expired or invalid{detail_note} - tender collection paused. "
+                    f"Update HIGHERGOV_API_KEY at {link} and re-run.",
+                    unfurl=False,
+                )
     except Exception as e:
-        logger.critical("Fatal run error: %s", _redact_secrets(e))
+        logger.critical("Fatal collector error: %s", _redact_secrets(e))
     finally:
-        logger.info("Run stats at exit: %s", stats)
+        logger.info("Final stats at exit: %s", stats)
         if state_store:
             state_store.close()
         if http_client:

@@ -24,7 +24,7 @@ from slack_sdk import WebClient
 from slack_sdk.errors import SlackApiError, SlackRequestError
 from urllib3.util.retry import Retry
 
-BUILD_TAG = "v16.1-definitive"
+BUILD_TAG = "v16.3-verified"
 
 def _env_int(name: str, default: int) -> int:
     raw = os.getenv(name)
@@ -94,7 +94,7 @@ class Config:
 
     PAGE_SIZE = max(10, min(100, _env_int("PAGE_SIZE", 50)))
     MAX_RECORDS_PER_RUN = _env_int("MAX_RECORDS_PER_RUN", 1200)
-    MAX_API_CALLS = _env_int("MAX_API_CALLS", 120)
+    MAX_API_CALLS = _env_int("MAX_API_CALLS", 200)
     MIN_API_INTERVAL_SEC = _env_float("MIN_API_INTERVAL_SEC", 0.5)
     MAX_PAGES_TO_FETCH = _env_int("MAX_PAGES_TO_FETCH", 25)
     PAGES_PER_WAVE = _env_int("PAGES_PER_WAVE", 1)
@@ -105,7 +105,7 @@ class Config:
     MAX_SUMMARY_CHARS = _env_int("MAX_SUMMARY_CHARS", 250)
     MAX_SUMMARY_SENTENCES = _env_int("MAX_SUMMARY_SENTENCES", 2)
     INCLUDE_EXTRA_FIELDS = _env_bool("INCLUDE_EXTRA_FIELDS", True)
-    INCLUDE_MATCH_REASON = _env_bool("INCLUDE_MATCH_REASON", False)
+    INCLUDE_MATCH_REASON = _env_bool("INCLUDE_MATCH_REASON", True)
 
     MIN_BUDGET = _env_int("MIN_BUDGET", 10000)
     MAX_BUDGET = _env_int("MAX_BUDGET", 800000)
@@ -115,7 +115,7 @@ class Config:
     ALLOW_REMOTE_FEDERAL = _env_bool("ALLOW_REMOTE_FEDERAL", True)
 
     EVAL_POLICY = os.getenv("EVAL_POLICY", "").strip() or (
-        f"v16.1-{MIN_BUDGET}-{MAX_BUDGET}-c{CEILING_FACTOR}-d{MAX_DAYS_UNTIL_DEADLINE}")
+        f"v16.3-{MIN_BUDGET}-{MAX_BUDGET}-c{CEILING_FACTOR}-d{MAX_DAYS_UNTIL_DEADLINE}")
 
     HARD_EXCLUDE_WOSB = ["wosb", "edwosb", "women-owned", "women owned", "women's small business", "woman-owned", "woman owned"]
     SKIP_NOTICE_TYPES = ["rfi", "sources sought", "sources-sought", "presolicitation", "pre-solicitation",
@@ -224,8 +224,7 @@ class StateStore:
             self.conn.execute("DELETE FROM seen_ids WHERE id >= ? AND id < ?", (prefix + "0", f"{prefix}{today}:"))
         self.conn.commit()
 
-    def count(self) -> int:
-        return self.conn.execute("SELECT COUNT(*) FROM seen_ids").fetchone()[0]
+    def count(self) -> int: return self.conn.execute("SELECT COUNT(*) FROM seen_ids").fetchone()[0]
 
     def get_cursor(self, stream_key: str) -> int:
         try:
@@ -245,8 +244,7 @@ class StateStore:
         clean_ids = [i for i in ids if i]
         if not clean_ids: return False
         ph = ",".join("?" * len(clean_ids))
-        try:
-            return self.conn.execute(f"SELECT 1 FROM seen_ids WHERE id IN ({ph}) LIMIT 1", clean_ids).fetchone() is not None
+        try: return self.conn.execute(f"SELECT 1 FROM seen_ids WHERE id IN ({ph}) LIMIT 1", clean_ids).fetchone() is not None
         except sqlite3.DatabaseError:
             logger.critical("State read failed; rebuilding, failing open.")
             self._rebuild()
@@ -300,13 +298,14 @@ class DataCleaner:
         return re.sub(r"\s+", " ", html.unescape(clean)).strip()
 
     @staticmethod
-    def unwrap_text(val: Any, preferred_keys: Tuple[str, ...] = ("description", "name", "title", "type", "code")) -> str:
+    def unwrap_text(val: Any, preferred_keys: Tuple[str, ...] = ("description", "name", "title", "type", "code"), max_parts: int = 1) -> str:
         if val is None or isinstance(val, bool): return ""
         if isinstance(val, dict):
             parts = [DataCleaner.display_text(val.get(k)) for k in preferred_keys if val.get(k) and not isinstance(val.get(k), (dict, list, bool))]
-            return " - ".join(dict.fromkeys(parts))[:2] if parts else ""
+            parts = list(dict.fromkeys(p for p in parts if p))
+            return " - ".join(parts[:max(1, max_parts)])
         if isinstance(val, list):
-            items = [DataCleaner.unwrap_text(x, preferred_keys) for x in val]
+            items = [DataCleaner.unwrap_text(x, preferred_keys, max_parts=max_parts) for x in val]
             return ", ".join(x for x in items if x)
         return DataCleaner.display_text(val)
 
@@ -324,8 +323,7 @@ class DataCleaner:
         return True
 
     @staticmethod
-    def normalize_text(s: Any) -> str:
-        return re.sub(r"[^a-z0-9]+", "", html.unescape(str(s or "")).lower())
+    def normalize_text(s: Any) -> str: return re.sub(r"[^a-z0-9]+", "", html.unescape(str(s or "")).lower())
 
     @staticmethod
     def escape_for_slack(text: Any) -> str:
@@ -490,8 +488,7 @@ class DataCleaner:
         return dt < datetime.now(timezone.utc) if dt else False
 
     @staticmethod
-    def slugify(t: Any) -> str:
-        return re.sub(r"[-\s]+", "-", re.sub(r"[^\w\s-]", "", str(t)).strip().lower())
+    def slugify(t: Any) -> str: return re.sub(r"[-\s]+", "-", re.sub(r"[^\w\s-]", "", str(t)).strip().lower())
 
     @staticmethod
     def build_highergov_url(item: Dict[str, Any]) -> str:
@@ -690,8 +687,7 @@ class DataCleaner:
         return None
 
     @staticmethod
-    def _fmt_money(n: float) -> str:
-        return "${:,.0f}".format(n) if float(n).is_integer() else "${:,.2f}".format(n)
+    def _fmt_money(n: float) -> str: return "${:,.0f}".format(n) if float(n).is_integer() else "${:,.2f}".format(n)
 
     @staticmethod
     def _parse_single_amount(s: str) -> Optional[float]:
@@ -751,9 +747,7 @@ class DataCleaner:
         return ex
 
 class ResilientHttpClient:
-    _QUOTA_TOKENS = ("limit", "quota", "record", "10,000", "10000", "exceed", "monthly", "usage", "allowance", "throttl", "maximum")
-
-    def __init__(self, timeout: int = 25, max_file_size_mb: int = 50, file_timeout: int = 120, max_calls: int = 120, max_records: int = 1200, min_interval_sec: float = 0.5):
+    def __init__(self, timeout: int = 25, max_file_size_mb: int = 50, file_timeout: int = 120, max_calls: int = 200, max_records: int = 1200, min_interval_sec: float = 0.5):
         self.timeout = timeout
         self.file_timeout = file_timeout
         self.max_file_size_mb = max_file_size_mb
@@ -768,6 +762,7 @@ class ResilientHttpClient:
         self.quota_exceeded = False
         self.quota_detail = ""
         self.any_auth_succeeded = False
+        self._key_check_attempted = False
         self.failures_by_bucket: Dict[str, int] = {}
         self.session = requests.Session()
         retry = Retry(total=2, backoff_factor=2, status_forcelist=[500, 502, 503, 504], allowed_methods=["GET", "HEAD"])
@@ -810,6 +805,28 @@ class ResilientHttpClient:
         has_cap = any(t in dl for t in ("limit", "exceed", "reach", "maximum", "throttl", "used up"))
         return has_scope and has_cap
 
+    def _verify_api_key_directly(self, api_key: str) -> bool:
+        if self._key_check_attempted or not api_key: return self.any_auth_succeeded
+        self._key_check_attempted = True
+        probe_url = "https://www.highergov.com/api-external/opportunity/"
+        self._pace_highergov(probe_url)
+        self.calls += 1
+        try:
+            today_et = datetime.now(EASTERN_TZ).strftime("%Y-%m-%d")
+            r = self.session.get(probe_url, params={"api_key": api_key, "captured_date": today_et, "page_number": "1", "page_size": "1"}, timeout=self.timeout)
+            if r.status_code == 200:
+                self.any_auth_succeeded = True
+                return True
+            detail = self._extract_error_detail(r)
+            if self._is_quota_detail(detail):
+                self.quota_exceeded = True; self.quota_detail = detail or f"HTTP {r.status_code} usage limit"
+                return True
+            if r.status_code in (401, 403):
+                self.auth_detail = detail or f"HTTP {r.status_code}"
+                return False
+        except requests.exceptions.RequestException: return True
+        return True
+
     def get_json_with_status(self, url: str, params: Optional[Dict[str, Any]] = None, is_document_endpoint: bool = False, is_pagination_page: bool = False, bucket: str = "default") -> Tuple[int, Any]:
         for rl_attempt in range(3):
             self._pace_highergov(url)
@@ -846,7 +863,11 @@ class ResilientHttpClient:
                         self.auth_failed = True; self.auth_detail = detail or "HTTP 401 Unauthorized"
                         logger.critical("HigherGov API key rejected (401): %s", self.auth_detail)
                         return status, {}
-                    if not self.quota_exceeded:
+                    api_key_val = (params or {}).get("api_key") or Config.HIGHERGOV_API_KEY
+                    if not self._verify_api_key_directly(str(api_key_val)):
+                        self.auth_failed = True
+                        logger.critical("HigherGov API key confirmed invalid/expired (403): %s", self.auth_detail)
+                    elif not self.quota_exceeded:
                         logger.warning("Filter [%s] forbidden on current HigherGov plan (%s); disabling bucket.", bucket, detail)
                         self.failures_by_bucket[bucket] = 5
                     return status, {}
@@ -932,7 +953,7 @@ class HigherGovClient:
                 if isinstance(pag, dict):
                     tot = pag.get("pages") or pag.get("num_pages")
                     if isinstance(tot, int) and tot >= 1: return None, (current_page >= tot)
-        return None, (count_on_page < page_size)
+        return None, False
 
     @staticmethod
     def _top_sig(items: List[Dict[str, Any]]) -> Tuple[str, ...]:
@@ -969,8 +990,6 @@ class HigherGovClient:
             if source_type: base_params["source_type"] = source_type
             if search_id: base_params["search_id"] = search_id
             if captured_date: base_params["captured_date"] = captured_date
-            
-            # Param downgrade ladder to prevent 400s on restrictive views
             optional_params = ["ordering", "page_size", "source_type", "captured_date"]
             params = dict(base_params)
             params["ordering"] = "-captured_date"
@@ -1119,8 +1138,7 @@ class SlackService:
         return res.get("ts") if res else None
 
     @staticmethod
-    def _safe_slack_url(url: str) -> str:
-        return url.strip().replace(" ", "%20").replace("<", "%3C").replace(">", "%3E").replace("|", "%7C")
+    def _safe_slack_url(url: str) -> str: return url.strip().replace(" ", "%20").replace("<", "%3C").replace(">", "%3E").replace("|", "%7C")
 
     @staticmethod
     def _cap(s: Optional[str], limit: int) -> Optional[str]:
@@ -1603,6 +1621,17 @@ def main() -> None:
         logger.info("Collection complete. Stats: %s", stats)
         logger.info("Collected: %s/%s (State/Local=%s, Federal=%s) | Pages=%s | Records=%s/%s | HTTP calls=%s",
                     collected, n, posted["State/Local"], posted["Federal"], stats["pages_fetched"], http_client.records_fetched, config.MAX_RECORDS_PER_RUN, http_client.calls)
+
+        if collected == 0:
+            if http_client.quota_exceeded: reason = "HigherGov monthly record quota exhausted (key is valid)."
+            elif http_client.auth_failed: reason = "HigherGov API key invalid/expired."
+            elif stats["records_fetched"] == 0: reason = "API returned zero records (plan/filter restriction or param rejection)."
+            else: reason = "Records scanned but none passed gates: " + json.dumps(stats)
+            logger.critical("ZERO-COLLECTION RUN: %s", reason)
+            zero_id = f"alert:{datetime.now(timezone.utc).strftime('%Y-%m-%d')}:zero_collection"
+            if not state_store.is_seen_any([zero_id]):
+                state_store.mark_seen([zero_id], checkpoint=True)
+                slack._safe_message("Collection run finished with 0 tenders. Diagnosis: " + reason + " | Stats: " + json.dumps(stats) + " | Action: verify HIGHERGOV_API_KEY / plan filters; targeting gates unchanged.", unfurl=False)
 
         if http_client.quota_exceeded:
             logger.critical("HigherGov monthly record limit reached (%s). Key is valid; collection paused until quota resets or limit is raised.", http_client.quota_detail)

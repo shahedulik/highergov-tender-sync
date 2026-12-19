@@ -24,7 +24,9 @@ from slack_sdk import WebClient
 from slack_sdk.errors import SlackApiError, SlackRequestError
 from urllib3.util.retry import Retry
 
-BUILD_TAG = "v16.3-verified"
+from vault_enricher import VaultEnricher, normalize_agency_key
+
+BUILD_TAG = "v17.0-vault"
 
 
 def _env_int(name: str, default: int) -> int:
@@ -106,6 +108,8 @@ class Config:
     }
 
     STATE_DB_PATH = os.getenv("STATE_DB_PATH", "seen_ids.db")
+    VAULT_DB_PATH = os.getenv("VAULT_DB_PATH", "vault.db")
+    TARGET_STATES = [s.strip().upper() for s in os.getenv("TARGET_STATES", "NY,NJ,PA").split(",") if s.strip()]
     REQUEST_TIMEOUT = _env_int("REQUEST_TIMEOUT", 25)
     SLACK_TIMEOUT = _env_int("SLACK_TIMEOUT", 120)
     FILE_TIMEOUT = _env_int("FILE_TIMEOUT", 120)
@@ -135,8 +139,9 @@ class Config:
     ALLOW_REMOTE_FEDERAL = _env_bool("ALLOW_REMOTE_FEDERAL", True)
 
     EVAL_POLICY = os.getenv("EVAL_POLICY", "").strip() or (
-        f"v16.3-{MIN_BUDGET}-{MAX_BUDGET}-c{CEILING_FACTOR}-d{MAX_DAYS_UNTIL_DEADLINE}"
+        f"v17.0-{MIN_BUDGET}-{MAX_BUDGET}-c{CEILING_FACTOR}-d{MAX_DAYS_UNTIL_DEADLINE}"
     )
+    DIRECTORY_MATCH_BONUS = _env_int("DIRECTORY_MATCH_BONUS", 5)
 
     HARD_EXCLUDE_WOSB = [
         "wosb", "edwosb", "women-owned", "women owned", "women's small business",
@@ -305,6 +310,23 @@ class StateStore:
             "next_page INTEGER NOT NULL, "
             "updated_at TEXT NOT NULL)"
         )
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS discovered_contacts ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "name TEXT NOT NULL DEFAULT '', "
+            "email TEXT NOT NULL DEFAULT '', "
+            "email_norm TEXT NOT NULL DEFAULT '', "
+            "email_valid INTEGER NOT NULL DEFAULT 0, "
+            "email_domain TEXT NOT NULL DEFAULT '', "
+            "phone TEXT NOT NULL DEFAULT '', "
+            "agency_raw TEXT NOT NULL DEFAULT '', "
+            "agency_norm TEXT NOT NULL DEFAULT '', "
+            "contact_key TEXT NOT NULL, "
+            "is_generic_inbox INTEGER NOT NULL DEFAULT 0, "
+            "source_url TEXT NOT NULL DEFAULT '', "
+            "created_at TEXT NOT NULL, "
+            "UNIQUE(contact_key, agency_norm))"
+        )
         self.conn.commit()
 
     def prune_stale_daily_ids(self) -> None:
@@ -357,25 +379,123 @@ class StateStore:
             self._rebuild()
             return False
 
-    def mark_seen(self, ids: List[str], checkpoint: bool = False) -> None:
+    def mark_seen(self, ids: List[str], checkpoint: bool = False, commit: bool = True) -> None:
         clean_ids = [i for i in ids if i]
         if not clean_ids:
             return
         try:
-            self._insert(clean_ids, checkpoint)
+            self._insert(clean_ids, checkpoint=checkpoint, commit=commit)
         except sqlite3.DatabaseError:
             logger.critical("State write failed; rebuilding, retrying once.")
             self._rebuild()
-            self._insert(clean_ids, checkpoint)
+            self._insert(clean_ids, checkpoint=checkpoint, commit=commit)
 
-    def _insert(self, ids: List[str], checkpoint: bool = False) -> None:
+    def _insert(self, ids: List[str], checkpoint: bool = False, commit: bool = True) -> None:
         self.conn.executemany("INSERT OR IGNORE INTO seen_ids (id) VALUES (?)", [(i,) for i in ids])
-        self.conn.commit()
-        if checkpoint:
+        if commit:
+            self.conn.commit()
+        if checkpoint and commit:
             try:
                 self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
             except sqlite3.DatabaseError:
                 pass
+
+    def save_discovered_contact(
+        self,
+        name: str,
+        email: str,
+        phone: str,
+        agency_raw: str,
+        source_url: str,
+    ) -> None:
+        agency_norm = normalize_agency_key(agency_raw or "")
+        if not agency_norm:
+            return
+
+        email = (email or "").strip().lower()
+        email_valid = int(bool(email and _EMAIL_RE.fullmatch(email)))
+        email_norm = email if email_valid else ""
+        email_domain = email_norm.split("@", 1)[1] if "@" in email_norm else ""
+
+        phone = (phone or "").strip()
+        phone_digits = re.sub(r"\D", "", phone)
+        if len(phone_digits) == 11 and phone_digits.startswith("1"):
+            phone_digits = phone_digits[1:]
+        if len(phone_digits) == 10:
+            phone = f"{phone_digits[:3]}-{phone_digits[3:6]}-{phone_digits[6:]}"
+
+        contact_key = email_norm or phone_digits
+        if not contact_key:
+            return
+
+        generic_prefixes = {
+            "purchasing", "procurement", "bids", "bid", "gbids", "rfp", "proposals",
+            "contracts", "solicitations", "vendor", "clerk", "finance", "info", "admin",
+        }
+        local = email_norm.split("@", 1)[0] if email_norm else ""
+        local_tokens = [tok for tok in re.split(r"[^a-z0-9]+", local) if tok]
+        context = f"{name or ''} {agency_raw or ''}".lower()
+        is_generic = any(local.startswith(p) or p in local_tokens for p in generic_prefixes) or any(
+            re.search(rf"\b{re.escape(p)}\b", context) for p in generic_prefixes
+        )
+
+        now_s = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.conn.execute(
+            """
+            INSERT OR IGNORE INTO discovered_contacts (
+                name, email, email_norm, email_valid, email_domain, phone,
+                agency_raw, agency_norm, contact_key, is_generic_inbox, source_url, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                (name or "").strip(),
+                email_norm if email_valid else "",
+                email_norm,
+                email_valid,
+                email_domain,
+                phone,
+                (agency_raw or "").strip(),
+                agency_norm,
+                contact_key,
+                1 if is_generic else 0,
+                (source_url or "").strip(),
+                now_s,
+            ),
+        )
+        self.conn.commit()
+
+    def load_discovered_contacts(self) -> List[Dict[str, Any]]:
+        rows = self.conn.execute(
+            """
+            SELECT
+                name, email, email_norm, email_valid, email_domain, phone,
+                agency_raw, agency_norm, is_generic_inbox
+            FROM discovered_contacts
+            ORDER BY id ASC
+            """
+        ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for row in rows:
+            out.append(
+                {
+                    "name": row[0] or "",
+                    "email": row[1] or "",
+                    "email_norm": row[2] or "",
+                    "email_valid": int(row[3] or 0),
+                    "email_domain": row[4] or "",
+                    "phone": row[5] or "",
+                    "agency_raw": row[6] or "",
+                    "agency_norm": row[7] or "",
+                    "is_generic_inbox": int(row[8] or 0),
+                }
+            )
+        return out
+
+    def flush(self) -> None:
+        try:
+            self.conn.commit()
+        except sqlite3.DatabaseError as e:
+            logger.warning("State flush skipped: %s", _redact_secrets(e))
 
     def _rebuild(self) -> None:
         try:
@@ -1782,6 +1902,7 @@ class SlackService:
         hg_client: HigherGovClient,
         on_main_posted: Optional[Callable[[], None]] = None,
         relevance_reasons: Optional[List[str]] = None,
+        enrichment: Optional[Dict[str, Any]] = None,
     ) -> bool:
         esc = DataCleaner.escape_for_slack
         cap = self._cap
@@ -1800,6 +1921,13 @@ class SlackService:
         nt_raw = DataCleaner.notice_type_text(item)
         nt = nt_raw.upper() if DataCleaner.is_valid(nt_raw) else None
         extras = DataCleaner.get_enrichment_data(item)
+        enrichment = enrichment or {}
+        jur = enrichment.get("jurisdiction") if isinstance(enrichment.get("jurisdiction"), dict) else None
+        directory_contact = (
+            enrichment.get("directory_contact")
+            if isinstance(enrichment.get("directory_contact"), dict)
+            else None
+        )
 
         parts: List[str] = [
             f"Topic : {esc(agency)} — {esc(display_title)}" if agency else f"Topic : {esc(display_title)}"
@@ -1808,8 +1936,43 @@ class SlackService:
             parts.append("Summary : " + esc(summary))
         if location:
             parts.append("Location : " + esc(location))
+        if jur:
+            jur_name = DataCleaner.display_text(jur.get("display_name")) or "Unknown"
+            jur_state = DataCleaner.display_text(jur.get("state_abbr")) or "NA"
+            try:
+                jur_pop = int(jur.get("pop_2025") or 0)
+            except (TypeError, ValueError):
+                jur_pop = 0
+            try:
+                jur_growth = float(jur.get("growth_5yr_pct") or 0.0)
+            except (TypeError, ValueError):
+                jur_growth = 0.0
+            parts.append(
+                f"Jurisdiction : {esc(jur_name)}, {esc(jur_state)} ({jur_pop:,} pop, {jur_growth:+.1f}% 5yr)"
+            )
         if contact:
             parts.append("Contact: " + esc(contact))
+        has_highergov_email_contact = bool(contact and "@" in contact)
+        if (not has_highergov_email_contact) and directory_contact:
+            dc_name = DataCleaner.display_text(directory_contact.get("name"))
+            dc_email = DataCleaner.display_text(directory_contact.get("email"))
+            if int(directory_contact.get("email_valid") or 0) == 0:
+                dc_email = ""
+            dc_phone = DataCleaner.display_text(directory_contact.get("phone"))
+            methods = [m for m in (dc_email, dc_phone) if m]
+            if dc_name and methods:
+                dc_text = f"{dc_name} ({', '.join(methods)})"
+            elif dc_name:
+                dc_text = dc_name
+            else:
+                dc_text = ", ".join(methods)
+            if dc_text:
+                label = (
+                    "Directory Contact (Agency Desk) : "
+                    if int(directory_contact.get("is_generic_inbox") or 0)
+                    else "Directory Contact (Prior Buyer - Verify) : "
+                )
+                parts.append(label + esc(dc_text))
         if budget:
             parts.append("AI Estimated Budget : " + esc(budget))
         if due:
@@ -1942,6 +2105,8 @@ class RelevanceScorer:
     _COUNTRY_TOKENS = {"usa", "us", "u.s.", "u.s.a.", "united states", "united states of america"}
     _CITY_RE: Dict[str, re.Pattern] = {}
     _CANONICAL_CITY: Dict[str, str] = {c.lower(): c for c in Config.CITY_STATE}
+    vault: Optional[VaultEnricher] = None
+    last_enrichment: Dict[str, Any] = {}
 
     @classmethod
     def _init_city_regex(cls) -> None:
@@ -2091,15 +2256,16 @@ class RelevanceScorer:
         agency_title = re.sub(r"\bmt\.\s*", "mount ", f"{agency} {title}")
 
         m_ov = cls._OVERRIDE_CITY_RE.search(loc) or cls._OVERRIDE_CITY_RE.search(agency_title)
-        if m_ov and not cls._has_non_target_state(loc):
-            ov_city = m_ov.group(0).title()
-            ov_st = Config.CITY_OVERRIDES[m_ov.group(0).lower()]
-            return True, 25, f"Priority city: {ov_city} ({ov_st})"
-
-        if loc and cls._has_non_target_state(loc):
+        has_non_target_state = bool(loc and cls._has_non_target_state(loc))
+        if has_non_target_state:
             if source == "Federal" and Config.ALLOW_REMOTE_FEDERAL and is_remote:
                 return True, 12, "Remote Federal"
             return False, 0, "Out-of-target geography"
+
+        if m_ov:
+            ov_city = m_ov.group(0).title()
+            ov_st = Config.CITY_OVERRIDES[m_ov.group(0).lower()]
+            return True, 25, f"Priority city: {ov_city} ({ov_st})"
 
         st = cls.location_state(loc)
         if not st:
@@ -2110,6 +2276,12 @@ class RelevanceScorer:
                 m_up = cls._TARGET_ABBR_UPPER_RE.search(loc)
                 if m_up:
                     st = m_up.group(0).upper()
+
+        if cls.vault:
+            jur = cls.vault.resolve_jurisdiction(loc, agency, title, detected_state=st)
+            if jur:
+                cls.last_enrichment["jurisdiction"] = jur
+                return True, 25, f"Priority city: {jur['display_name']} ({jur['state_abbr']})"
 
         if st:
             cre = cls._CITY_RE.get(st)
@@ -2135,8 +2307,13 @@ class RelevanceScorer:
 
         return True, (14 if is_remote else 10), ("Remote" if is_remote else None)
 
-    @staticmethod
-    def budget_match(item: Dict[str, Any]) -> Tuple[bool, int, Optional[str]]:
+    @classmethod
+    def budget_match(
+        cls,
+        item: Dict[str, Any],
+        source: str = "Federal",
+        jur: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[bool, int, Optional[str]]:
         ceiling_cap = Config.MAX_BUDGET * Config.CEILING_FACTOR
         mn = DataCleaner._parse_num(
             item.get("estimated_value_min")
@@ -2164,6 +2341,9 @@ class RelevanceScorer:
             )
 
         if single is None and mn is None and mx is None:
+            if cls.vault:
+                pts, reason = cls.vault.score_undisclosed_budget(source, jur)
+                return True, pts, reason
             return True, 8, None
         if single is not None:
             if single < Config.MIN_BUDGET or single > ceiling_cap or single > Config.HARD_MAX_CEILING:
@@ -2200,13 +2380,15 @@ class RelevanceScorer:
         source: str,
         effective_naics: Optional[str] = None,
     ) -> Tuple[bool, int, List[str], str]:
+        cls.last_enrichment = {}
         scope_ok, scope_pts, scope_reason = cls.scope_gate(item, effective_naics=effective_naics)
         if not scope_ok:
             return False, 0, [scope_reason], "scope_rejected"
         geo_ok, geo_pts, geo_reason = cls.geo_gate(item, source=source)
         if not geo_ok:
             return False, 0, [geo_reason or "Out-of-target geography"], "geo_rejected"
-        b_ok, b_pts, b_reason = cls.budget_match(item)
+        jur = cls.last_enrichment.get("jurisdiction") if cls.last_enrichment else None
+        b_ok, b_pts, b_reason = cls.budget_match(item, source=source, jur=jur)
         if not b_ok:
             return False, 0, [b_reason or "Budget out of band"], "budget_rejected"
 
@@ -2216,6 +2398,14 @@ class RelevanceScorer:
         if b_reason:
             reasons.append(b_reason)
         score = min(100, scope_pts + geo_pts + b_pts)
+        if cls.vault:
+            agency = DataCleaner.clean_agency(item)
+            contact = DataCleaner.clean_contact(item)
+            directory_contact = cls.vault.lookup_contact(agency, contact)
+            if directory_contact:
+                cls.last_enrichment["directory_contact"] = directory_contact
+                score = min(100, score + Config.DIRECTORY_MATCH_BONUS)
+                reasons.append("Directory Contact Match")
         return True, score, reasons, ""
 
 
@@ -2411,6 +2601,7 @@ def main() -> None:
 
     http_client: Optional[ResilientHttpClient] = None
     state_store: Optional[StateStore] = None
+    vault: Optional[VaultEnricher] = None
     collected = 0
     posted = {"State/Local": 0, "Federal": 0}
     stats = {
@@ -2443,6 +2634,9 @@ def main() -> None:
             min_interval_sec=config.MIN_API_INTERVAL_SEC,
         )
         state_store = StateStore(config.STATE_DB_PATH)
+        vault = VaultEnricher(config.VAULT_DB_PATH, config.TARGET_STATES)
+        vault.merge_discovered_contacts(state_store.load_discovered_contacts())
+        RelevanceScorer.vault = vault
         hg = HigherGovClient(http_client, config.HIGHERGOV_API_KEY, page_size=config.PAGE_SIZE)
         slack = SlackService(
             token=config.SLACK_BOT_TOKEN,
@@ -2493,7 +2687,7 @@ def main() -> None:
                 cur = state_store.get_cursor(skey)
                 stream_queues[skey] = [1] + list(range(max(2, cur), st["max_pages"] + 1))
 
-        overflow_pool: List[Tuple[int, str, Dict[str, Any], List[str], List[str], List[str]]] = []
+        overflow_pool: List[Tuple[int, str, Dict[str, Any], List[str], List[str], List[str], Dict[str, Any]]] = []
 
         def _collapse_bucket_siblings(target_bucket: str, keep_skey: str) -> int:
             collapsed_cnt = 0
@@ -2514,6 +2708,7 @@ def main() -> None:
             cands: List[str],
             variants: List[str],
             is_backfill: bool,
+            enrichment: Optional[Dict[str, Any]] = None,
         ) -> bool:
             nonlocal collected
             link = DataCleaner.build_highergov_url(item)
@@ -2531,8 +2726,31 @@ def main() -> None:
                 hg_client=hg,
                 on_main_posted=_commit,
                 relevance_reasons=[f"Fit {score}/100"] + reasons,
+                enrichment=enrichment,
             ):
                 _commit()
+                if vault:
+                    contact_name, contact_email, contact_phone = vault.extract_structured_contact(item)
+                    agency_raw = DataCleaner.clean_agency(item) or ""
+                    state_store.save_discovered_contact(
+                        contact_name,
+                        contact_email,
+                        contact_phone,
+                        agency_raw,
+                        link,
+                    )
+                    vault.merge_discovered_contacts(
+                        [
+                            {
+                                "name": contact_name,
+                                "email": contact_email,
+                                "email_valid": 1 if contact_email else 0,
+                                "phone": contact_phone,
+                                "agency_raw": agency_raw,
+                                "agency_norm": normalize_agency_key(agency_raw),
+                            }
+                        ]
+                    )
                 slack_topics.update(variants)
                 collected += 1
                 posted[source] += 1
@@ -2562,15 +2780,15 @@ def main() -> None:
                 ),
                 reverse=True,
             )
-            remaining: List[Tuple[int, str, Dict[str, Any], List[str], List[str], List[str]]] = []
+            remaining: List[Tuple[int, str, Dict[str, Any], List[str], List[str], List[str], Dict[str, Any]]] = []
             for entry in overflow_pool:
-                score, src, item, reasons, cands, variants = entry
+                score, src, item, reasons, cands, variants, enrichment = entry
                 if collected >= n or posted[src] >= source_caps[src]:
                     remaining.append(entry)
                     continue
                 if any(c in seen_in_run for c in cands) or (variants and any(v in slack_topics for v in variants)):
                     continue
-                _deliver_candidate(item, src, score, reasons, cands, variants, is_backfill)
+                _deliver_candidate(item, src, score, reasons, cands, variants, is_backfill, enrichment=enrichment)
             overflow_pool[:] = remaining
 
         def _run_wave_pass(source_caps: Dict[str, int], is_backfill: bool) -> None:
@@ -2702,6 +2920,9 @@ def main() -> None:
                         page_fresh = 0
                         broke_mid_page = False
                         eff_naics = st["naics"] if st.get("naics_trusted") else None
+                        page_passes: List[
+                            Tuple[int, str, Dict[str, Any], List[str], List[str], List[str], Dict[str, Any]]
+                        ] = []
 
                         for item in items:
                             # Only stop mid-page if total run quota (20) is complete; otherwise buffer overflow from this paid page
@@ -2749,31 +2970,31 @@ def main() -> None:
                                 if variants and any(v in slack_topics for v in variants):
                                     stats["slack_duplicate_skipped"] += 1
                                     seen_in_run.update(cands)
-                                    state_store.mark_seen(cands)
+                                    state_store.mark_seen(cands, commit=False)
                                     continue
 
                                 if DataCleaner.is_expired(item):
                                     stats["expired_skipped"] += 1
                                     seen_in_run.update(cands)
-                                    state_store.mark_seen(cands)
+                                    state_store.mark_seen(cands, commit=False)
                                     continue
 
                                 if RelevanceScorer.notice_skip(item):
                                     stats["notice_skipped"] += 1
                                     seen_in_run.update(cands)
-                                    state_store.mark_seen(cands)
+                                    state_store.mark_seen(cands, commit=False)
                                     continue
 
                                 if RelevanceScorer.wosb_reject(item):
                                     stats["wosb_rejected"] += 1
                                     seen_in_run.update(cands)
-                                    state_store.mark_seen(cands)
+                                    state_store.mark_seen(cands, commit=False)
                                     continue
 
                                 if not RelevanceScorer.is_within_deadline_window(item):
                                     stats["deadline_too_far"] += 1
                                     seen_in_run.add(window_id)
-                                    state_store.mark_seen([window_id])
+                                    state_store.mark_seen([window_id], commit=False)
                                     continue
 
                                 ok, score, reasons, rej_cat = RelevanceScorer.evaluate(
@@ -2782,19 +3003,38 @@ def main() -> None:
                                 if not ok:
                                     stats[rej_cat] = stats.get(rej_cat, 0) + 1
                                     seen_in_run.add(eval_id)
-                                    state_store.mark_seen([eval_id])
+                                    state_store.mark_seen([eval_id], commit=False)
                                     continue
 
-                                if posted[item_source] >= source_caps[item_source]:
-                                    queued_in_run.update(cands)
-                                    overflow_pool.append((score, item_source, item, reasons, cands, variants))
-                                    continue
-
-                                _deliver_candidate(item, item_source, score, reasons, cands, variants, is_backfill)
+                                enrichment = dict(RelevanceScorer.last_enrichment) if RelevanceScorer.last_enrichment else {}
+                                page_passes.append((score, item_source, item, reasons, cands, variants, enrichment))
                             except Exception as e:
                                 logger.error("Item processing error (skipping): %s", _redact_secrets(e))
                                 continue
 
+                        page_passes.sort(key=lambda entry: entry[0], reverse=True)
+                        for score, item_source, item, reasons, cands, variants, enrichment in page_passes:
+                            if collected >= n or abort:
+                                broke_mid_page = True
+                                break
+                            if posted[item_source] >= source_caps[item_source]:
+                                queued_in_run.update(cands)
+                                overflow_pool.append((score, item_source, item, reasons, cands, variants, enrichment))
+                                continue
+                            if any(c in seen_in_run for c in cands) or (variants and any(v in slack_topics for v in variants)):
+                                continue
+                            _deliver_candidate(
+                                item,
+                                item_source,
+                                score,
+                                reasons,
+                                cands,
+                                variants,
+                                is_backfill,
+                                enrichment=enrichment,
+                            )
+
+                        state_store.flush()
                         if broke_mid_page:
                             if page >= 2:
                                 state_store.set_cursor(skey, page)
@@ -2894,6 +3134,8 @@ def main() -> None:
         logger.critical("Fatal collector error: %s", _redact_secrets(e))
     finally:
         logger.info("Final stats at exit: %s", stats)
+        RelevanceScorer.vault = None
+        RelevanceScorer.last_enrichment = {}
         if state_store:
             state_store.close()
         if http_client:

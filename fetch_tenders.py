@@ -26,7 +26,7 @@ from urllib3.util.retry import Retry
 
 from vault_enricher import VaultEnricher, normalize_agency_key
 
-BUILD_TAG = "v17.1-nationwide-vault"
+BUILD_TAG = "v18.0-sled-precision"
 
 
 def _env_int(name: str, default: int) -> int:
@@ -91,18 +91,17 @@ class Config:
     ALERT_ON_AUTH_FAILURE = _env_bool("ALERT_ON_AUTH_FAILURE", True)
 
     MAX_TENDERS_PER_RUN = _env_int("MAX_TENDERS_PER_RUN", 20)
-    STATE_LOCAL_RATIO = _env_float("STATE_LOCAL_RATIO", 0.8)
+    STATE_LOCAL_RATIO = _env_float("STATE_LOCAL_RATIO", 1.0)
 
     NAICS_CODES = [c.strip() for c in os.getenv(
         "NAICS_CODES",
-        "541511,541512,541519,518210,513210,511210,541611,541618,541690,"
-        "541430,541810,541890,541910,611430,611710,561499,512191,541370"
+        "541511,541512,611420,611430,541519,518210"
     ).split(",") if c.strip()]
     ALLOWED_NAICS: Set[str] = set(NAICS_CODES)
-    TIER1_NAICS: Set[str] = {
-        "541511", "541512", "541519", "518210", "513210", "511210",
-        "541611", "541618", "541690",
-    }
+    CORE_IT_NAICS: Set[str] = {"541511", "541512", "611420"}
+    CONDITIONAL_TRAINING_NAICS: Set[str] = {"611430"}
+    CONDITIONAL_INFRA_NAICS: Set[str] = {"541519", "518210"}
+    TIER1_NAICS: Set[str] = {"541511", "541512", "611420"}
     TIER3_GOODS_NAICS: Set[str] = {
         "423430", "423420", "443142", "334111", "334112", "334118",
     }
@@ -110,7 +109,7 @@ class Config:
     STATE_DB_PATH = os.getenv("STATE_DB_PATH", "seen_ids.db")
     VAULT_DB_PATH = os.getenv("VAULT_DB_PATH", "vault.db")
     TARGET_STATES = [s.strip().upper() for s in os.getenv("TARGET_STATES", "ALL").split(",") if s.strip()]
-    PRIORITY_STATES = [s.strip().upper() for s in os.getenv("PRIORITY_STATES", "").split(",") if s.strip()]
+    PRIORITY_STATES = [s.strip().upper() for s in os.getenv("PRIORITY_STATES", "NY,NJ,PA,CT,MA").split(",") if s.strip()]
     REQUEST_TIMEOUT = _env_int("REQUEST_TIMEOUT", 25)
     SLACK_TIMEOUT = _env_int("SLACK_TIMEOUT", 120)
     FILE_TIMEOUT = _env_int("FILE_TIMEOUT", 120)
@@ -133,85 +132,169 @@ class Config:
     INCLUDE_MATCH_REASON = _env_bool("INCLUDE_MATCH_REASON", True)
     INCLUDE_JURISDICTION_METRIC = _env_bool("INCLUDE_JURISDICTION_METRIC", True)
 
-    MIN_BUDGET = _env_int("MIN_BUDGET", 10000)
-    MAX_BUDGET = _env_int("MAX_BUDGET", 800000)
-    CEILING_FACTOR = _env_float("CEILING_FACTOR", 3.0)
-    HARD_MAX_CEILING = _env_int("HARD_MAX_CEILING", 10000000)
+    MIN_BUDGET = _env_int("MIN_BUDGET", 15000)
+    MAX_BUDGET = _env_int("MAX_BUDGET", 500000)
+    CEILING_FACTOR = _env_float("CEILING_FACTOR", 1.0)
+    HARD_MAX_CEILING = _env_int("HARD_MAX_CEILING", 500000)
+    MIN_DAYS_UNTIL_DEADLINE = _env_int("MIN_DAYS_UNTIL_DEADLINE", 14)
     MAX_DAYS_UNTIL_DEADLINE = _env_int("MAX_DAYS_UNTIL_DEADLINE", 60)
-    ALLOW_REMOTE_FEDERAL = _env_bool("ALLOW_REMOTE_FEDERAL", True)
+    ALLOW_REMOTE_FEDERAL = _env_bool("ALLOW_REMOTE_FEDERAL", False)
 
     EVAL_POLICY = os.getenv("EVAL_POLICY", "").strip() or (
-        f"v17.1-{MIN_BUDGET}-{MAX_BUDGET}-c{CEILING_FACTOR}-d{MAX_DAYS_UNTIL_DEADLINE}"
+        f"v18.0-{MIN_BUDGET}-{MAX_BUDGET}-c{CEILING_FACTOR}-d{MIN_DAYS_UNTIL_DEADLINE}-{MAX_DAYS_UNTIL_DEADLINE}"
     )
     DIRECTORY_MATCH_BONUS = _env_int("DIRECTORY_MATCH_BONUS", 5)
     PRIORITY_STATE_BONUS = _env_int("PRIORITY_STATE_BONUS", 3)
 
     HARD_EXCLUDE_WOSB = [
         "wosb", "edwosb", "women-owned", "women owned", "women's small business",
-        "woman-owned", "woman owned",
+        "woman-owned", "woman owned", "100% mwbe", "100% mbe", "mwbe set-aside",
+        "mbe set-aside", "mwbe only", "mbe only", "8(a)", "hubzone", "gsa hacs",
+        "seaport-nxg", "its87", "non-profit only", "nonprofit only",
+        "for-profit ineligible", "nonprofits only",
     ]
+    PORTAL_VERIFY_SET_ASIDES = ["sdvosbc", "sba"]
     SKIP_NOTICE_TYPES = [
-        "rfi", "sources sought", "sources-sought", "presolicitation", "pre-solicitation",
-        "market research", "request for information", "notice of intent",
-        "intent to sole source", "sole source notice", "auction", "surplus sale", "sale of",
+        "rfi", "request for information", "sources sought", "sources-sought",
+        "presolicitation", "pre-solicitation", "market research", "draft rfp",
+        "draft solicitation", "notice of intent", "intent to sole source",
+        "sole source", "single source", "single feasible source", "brand name only",
+        "authorized reseller", "award notice", "contract closeout", "closeout",
+        "nofo", "grant", "forecast", "board agenda", "school board minutes",
+        "budget signal", "special notice", "justification", "auction",
+        "surplus sale", "sale of",
     ]
     SKIP_NOTICE_TYPE_ONLY = [
         "forecast", "special notice", "award notice", "award", "justification", "grant",
     ]
-
+    LMS_RESCUE_TRIGGERS = ["sole source", "single source", "brand name only"]
+    LMS_RESCUE_TITLE = [
+        "learning management system", "lms", "elearning", "e-learning",
+        "online tutoring", "etutoring",
+    ]
+    POSITIVE_LANES: Dict[str, List[str]] = {
+        "OmniSmartLMS": [
+            "learning management system", "lms", "elearning", "e-learning",
+            "online tutoring", "etutoring", "scorm", "xapi",
+            "elearning course development",
+        ],
+        "Custom Apps": [
+            "custom software development", "custom application development",
+            "custom database", "web portal", "legacy system modernization",
+            "application modernization", "database modernization",
+            "compliance database", "workflow automation", "track and trace",
+            "intake portal", "licensing portal", "certification portal",
+            "grant management portal", "constituent portal", "public records portal",
+        ],
+        "Web & WCAG": [
+            "website redesign", "content migration",
+            "website hosting and maintenance", "wcag", "wcag 2.1", "wcag 2.2",
+            "ada website compliance", "ada compliance website",
+            "section 508 remediation", "digital accessibility", "drupal",
+            "wordpress", "mobile application development", "ui and ux redesign",
+            "ui/ux redesign",
+        ],
+        "Data & API": [
+            "electronic data transfer", "api integration", "api development",
+            "systems integration", "middleware development", "data migration",
+            "data pipeline", "etl", "analytics dashboard",
+            "outcomes monitoring dashboard", "open data portal", "reporting portal",
+            "data analytics",
+        ],
+        "Applied AI": [
+            "ai chatbot", "self-service chatbot", "generative ai", "virtual assistant",
+            "decision support", "decision support system", "document intelligence",
+            "intelligent document processing", "retrieval-augmented generation",
+            "ai pilot", "ai prototype", "predictive analytics", "ai workflow",
+        ],
+        "Cloud/QA/IT Training": [
+            "full-stack development", "agile software development", "cloud-native",
+            "qa automation", "automated software testing",
+            "software maintenance and support", "power bi training",
+            "applied ai workshop", "computer science educator training",
+            "computer science training", "cybersecurity awareness training",
+            "data analytics training",
+        ],
+    }
+    TRAINING_KEYWORDS = [
+        "power bi training", "applied ai workshop", "computer science educator training",
+        "computer science training", "cybersecurity awareness training",
+        "data analytics training", "learning management system", "lms", "elearning",
+        "e-learning", "online tutoring", "etutoring", "scorm", "xapi",
+        "elearning course development",
+    ]
+    SECURITY_OPS_TERMS = [
+        "tx-ramp level ii", "tx-ramp level 2", "fedramp", "govramp", "top secret",
+        "facility clearance", "soc 2 type 2", "soc 2 type ii", "$25m cyber",
+        "$25,000,000 cyber", "hard mail only", "sealed mail only", "hard copy only",
+        "no electronic submissions",
+        "secretary of state registration required at submission",
+    ]
+    COTS_TERMS = [
+        "cmms", "fmis", "rmis", "cad/avl", "scada", "cadd", "emr", "ehr",
+        "electronic health", "judicial case management", "esri utility network",
+        "hospital competency", "space occupancy", "prison pharmacy", "medicaid i-dd",
+        "broadcast mam", "mobile ad attribution", "treasury management",
+        "fleet management", "no custom development",
+        "custom development will not be considered", "cots only",
+        "commercial off-the-shelf only",
+    ]
+    OEM_ERATE_TERMS = [
+        "cisco", "rubrik", "atlassian", "microsoft unified", "clearview",
+        "magnet forensics", "wabco", "civicplus", "altera", "e-rate", "erate",
+        "usac", "form 470",
+    ]
+    ERATE_CONTEXT_TERMS = [
+        "e-rate", "erate", "usac", "internal connections", "switches", "cabling",
+        "wireless access", "broadband", "telecom",
+    ]
+    HARDWARE_PHRASES = [
+        "microsoft surface", "surface pro", "surface laptop", "firewall equipment",
+        "network switches", "wireless access points", "battery backup", "ipad",
+        "ipads", "printers", "audio visual", "avoip", "kiosks", "drones",
+        "robotics supplies", "laptops", "desktops", "chromebooks", "monitors",
+        "toner", "cabling",
+    ]
+    CLINICAL_K12_PHRASES = [
+        "dialectical behavior", "physical restraint", "seclusion and timeout",
+        "early literacy", "reading intervention", "k-12 reading",
+        "gifted and talented", "probation officer", "adult protective",
+        "guardianship", "arc-pa",
+    ]
+    TITLE_TRADE_TERMS = [
+        "construction", "roof replacement", "roofing", "roof", "surveying",
+        "pharmacy", "dental", "legal services", "security guards", "armed guards",
+        "guard services", "hvac", "boiler", "chiller", "paving", "asphalt",
+        "concrete", "plumbing", "excavation", "demolition", "sewer", "wastewater",
+        "stormwater", "water main", "bridge", "highway", "sidewalk", "elevator",
+        "fencing", "painting", "masonry", "carpentry", "flooring", "switchgear",
+        "generator", "vehicles", "trucks", "school bus", "transit bus",
+        "ambulance", "tractor", "furniture", "uniforms", "janitorial",
+        "custodial", "landscaping", "mowing", "tree removal",
+    ]
+    NOISE_TERMS = [
+        "staking", "brownfields", "snow removal", "road salt", "dining",
+        "food service", "cafeteria", "meals", "snacks", "concession", "surplus",
+        "auction", "nitrogen", "trailer", "tree corridor", "mural",
+        "advertising agency", "insurance broker", "rate study", "ammunition",
+    ]
+    BUDGET_INSURANCE_TERMS = [
+        "insurance", "liability", "bond", "bonding", "coverage", "umbrella",
+        "workers comp", "errors and omissions", "indemnif", "policy limit", "surety",
+    ]
+    FEDERAL_AGENCY_PATTERNS = [
+        "u.s. department of", "united states department of", "department of defense",
+        "dod", "navsea", "nswc", "uscg", "coast guard", "veterans affairs",
+        "va tac", "tsa", "u.s. treasury", "defense logistics agency", "dla",
+        "defense health agency", "dha", "hanscom afb", "air force", "u.s. army",
+        "u.s. navy", "ice ", "homeland security", "gsa", "epa", "nsf", "usaid",
+    ]
     SOFTWARE_DELIVERY = [
-        "software development", "application development", "custom development",
-        "web development", "website redesign", "website development", "website hosting",
-        "web application", "mobile application", "mobile app", "software as a service",
-        "saas", "cloud migration", "cloud hosting", "vendor-hosted", "hosted solution",
-        "system integration", "api integration", "data migration", "workflow automation",
-        "process automation", "application modernization", "it modernization",
-        "legacy modernization", "erp", "crm", "ecm", "cms", "lms", "ehr", "emr", "itsm",
-        "content management", "case management", "permitting system", "licensing system",
-        "data platform", "data warehouse", "data analytics", "business intelligence",
-        "analytics platform", "document management", "records management",
-        "grant management", "web portal", "online portal", "citizen portal",
-        "customer portal", "vendor portal", "portal development", "gis", "geospatial",
-        "work order software", "work order system", "311 system", "chatbot",
-        "artificial intelligence", "machine learning", "generative ai", "cybersecurity",
-        "software maintenance", "software support", "software licensing", "software solution",
-        "software implementation", "digital transformation", "database", "sharepoint",
-        "salesforce", "servicenow", "drupal", "wordpress", "billing system",
-        "utility billing", "scheduling system", "learning management", "electronic health",
-        "it consulting", "it services", "information technology", "digital marketing",
+        kw for kws in POSITIVE_LANES.values() for kw in kws
     ]
-    # Precise IT title keywords (no bare "system"/"application"/"modernization" that false-match HVAC/construction)
-    TITLE_DELIVERY = [
-        "website", "web design", "web services", "web portal", "web-based", "web development",
-        "web application", "website redesign", "digital marketing", "artificial intelligence",
-        "machine learning", "generative ai", "software", "crm", "erp", "ecm", "cms", "lms",
-        "ehr", "emr", "itsm", "gis", "geospatial", "saas", "cybersecurity", "intranet",
-        "chatbot", "database", "sharepoint", "salesforce", "servicenow", "drupal", "wordpress",
-        "mobile app", "mobile application", "software application", "custom application",
-        "application development", "application modernization", "it modernization",
-        "system integration", "information system", "management system", "permitting system",
-        "billing system", "utility billing", "ticketing system", "scheduling system",
-        "Data platform", "data warehouse", "data analytics", "business intelligence",
-        "analytics platform", "software platform", "digital platform", "cloud migration",
-        "cloud hosting", "cloud-based", "online portal", "citizen portal", "customer portal",
-        "it services", "information technology", "it consulting", "workflow automation",
-    ]
-    EXPLICIT_SW_RESCUE = [
-        "software", "website", "web portal", "web application", "mobile app", "saas",
-        "erp", "crm", "cms", "lms", "ehr", "emr", "itsm", "gis", "database",
-        "cybersecurity", "artificial intelligence", "machine learning", "chatbot",
-        "sharepoint", "salesforce", "servicenow",
-    ]
-    NON_IT_TRADE_TERMS = [
-        "laptops", "desktops", "chromebooks", "monitors", "printers", "toner", "cabling",
-        "furniture", "vehicles", "trucks", "school bus", "transit bus", "ambulance",
-        "tractor", "uniforms", "janitorial", "custodial", "landscaping", "mowing",
-        "tree removal", "snow removal", "hvac", "boiler", "chiller", "roofing", "paving",
-        "asphalt", "concrete", "plumbing", "excavation", "demolition", "sewer",
-        "wastewater", "stormwater", "water main", "water treatment", "bridge", "highway",
-        "sidewalk", "elevator", "fencing", "painting", "masonry", "carpentry", "flooring",
-        "switchgear", "generator", "food service", "cafeteria", "ammunition",
-    ]
+    TITLE_DELIVERY = SOFTWARE_DELIVERY[:]
+    EXPLICIT_SW_RESCUE = LMS_RESCUE_TITLE[:]
+    NON_IT_TRADE_TERMS = TITLE_TRADE_TERMS[:]
     REMOTE_TERMS = [
         "remote", "virtual", "online", "telework", "off-site", "offsite", "cloud-based",
         "cloud hosted", "vendor-hosted", "contractor-hosted", "contractor facility",
@@ -1484,10 +1567,13 @@ class HigherGovClient:
     _SLED_SOURCE_TOKENS = {"sled", "state", "local", "state_local", "sl", "education", "municipal"}
     _FED_SOURCE_TOKENS = {"sam", "dibbs", "sbir", "federal", "fed"}
     _SLED_AGENCY_WORDS = (
-        "state of ", "city of ", "county of ", "town of ", "village of ", "borough of ",
-        "township of ", "school district", "board of education", "university", "college",
-        "authority", "transit", "port authority", "mta", "nycha", "nyc ", "nys ",
-        "commonwealth of pennsylvania", "county", "township", "borough", "municipal",
+        "state of ", "commonwealth of ", "city of ", "county of ", "town of ",
+        "village of ", "borough of ", "township of ", "parish", "municipality",
+        "planning region", "school district", "unified school", "public schools",
+        "isd", "usd", "board of education", "community college", "university",
+        "college", "housing authority", "water district", "water authority",
+        "transit authority", "department of transportation", "port authority",
+        "authority", "mta", "nycha", "nyc ", "nys ", "septa", "dasny",
     )
 
     def __init__(self, http_client: ResilientHttpClient, api_key: str, page_size: int = 50):
@@ -1960,6 +2046,18 @@ class SlackService:
             parts.append(
                 f"Jurisdiction : {esc(jur_name)}, {esc(jur_state)} ({jur_pop:,} pop, {jur_growth:+.1f}% 5yr)"
             )
+        lane = DataCleaner.display_text(enrichment.get("lane"))
+        if lane:
+            parts.append("Lane : " + esc(lane))
+        portal_tag = DataCleaner.display_text(enrichment.get("portal_verify_set_aside"))
+        if portal_tag:
+            parts.append(
+                "Set-Aside Check : Tagged "
+                + esc(portal_tag)
+                + " — Verify on Portal (possible preference points / subcontracting goal)"
+            )
+        if enrichment.get("lms_challenge"):
+            parts.append("Notice Check : LMS Sole-Brand Challenge — Verify 90%+ OmniSmartLMS Fit")
         if contact:
             parts.append("Contact: " + esc(contact))
         has_highergov_email_contact = bool(contact and "@" in contact)
@@ -2052,31 +2150,45 @@ class SlackService:
         return True
 
 
+def _phrase_re(phrases: List[str], flags: int = re.I) -> re.Pattern:
+    ordered = sorted({p.lower() for p in phrases if p}, key=len, reverse=True)
+    return re.compile(r"\b(?:" + "|".join(re.escape(p) for p in ordered) + r")\b", flags)
+
+
 class RelevanceScorer:
-    _TITLE_DELIVERY_RE = re.compile(
-        r"\b(?:" + "|".join(re.escape(p.lower()) for p in sorted(Config.TITLE_DELIVERY, key=len, reverse=True)) + r")\b",
+    _TITLE_DELIVERY_RE = _phrase_re(Config.TITLE_DELIVERY)
+    _SOFTWARE_DELIVERY_RE = _phrase_re(Config.SOFTWARE_DELIVERY)
+    _EXPLICIT_SW_RESCUE_RE = _phrase_re(Config.EXPLICIT_SW_RESCUE)
+    _NON_IT_TRADE_RE = _phrase_re(Config.TITLE_TRADE_TERMS)
+    _SKIP_NOTICE_RE = _phrase_re(Config.SKIP_NOTICE_TYPES)
+    _LMS_RESCUE_TRIGGER_RE = _phrase_re(Config.LMS_RESCUE_TRIGGERS)
+    _LMS_RESCUE_TITLE_RE = _phrase_re(Config.LMS_RESCUE_TITLE)
+    _YCODE_RE = re.compile(r"\b\d{4,6}Y\d{3,5}\b", re.I)
+    _HARD_SET_ASIDE_RE = _phrase_re(Config.HARD_EXCLUDE_WOSB)
+    _PORTAL_SET_ASIDE_RE = _phrase_re(Config.PORTAL_VERIFY_SET_ASIDES)
+    _SECURITY_OPS_RE = _phrase_re(Config.SECURITY_OPS_TERMS)
+    _COTS_RE = _phrase_re(Config.COTS_TERMS)
+    _OEM_ERATE_RE = _phrase_re(Config.OEM_ERATE_TERMS)
+    _ERATE_CONTEXT_RE = _phrase_re(Config.ERATE_CONTEXT_TERMS)
+    _HARDWARE_RE = _phrase_re(Config.HARDWARE_PHRASES)
+    _CLINICAL_K12_RE = _phrase_re(Config.CLINICAL_K12_PHRASES)
+    _NOISE_RE = _phrase_re(Config.NOISE_TERMS)
+    _TRAINING_RE = _phrase_re(Config.TRAINING_KEYWORDS)
+    _POSITIVE_LANE_RES = {
+        lane: _phrase_re(keywords) for lane, keywords in Config.POSITIVE_LANES.items()
+    }
+    _CATEGORY_PAIR_RE = re.compile(r"\bcategory\s+[12]\b", re.I)
+    _HARDWARE_PROCURE_RE = re.compile(
+        r"\b(?:purchase of|supply of|procurement of|furnish and deliver)\b.{0,80}"
+        r"(?:" + "|".join(re.escape(p.lower()) for p in sorted(Config.HARDWARE_PHRASES, key=len, reverse=True)) + r")",
         re.I,
     )
-    _SOFTWARE_DELIVERY_RE = re.compile(
-        r"\b(?:" + "|".join(re.escape(p.lower()) for p in sorted(Config.SOFTWARE_DELIVERY, key=len, reverse=True)) + r")\b",
+    _MONEY_RE = re.compile(
+        r"\$?\s*(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s*(million|billion|m|b|k)?\b",
         re.I,
     )
-    _EXPLICIT_SW_RESCUE_RE = re.compile(
-        r"\b(?:" + "|".join(re.escape(p.lower()) for p in sorted(Config.EXPLICIT_SW_RESCUE, key=len, reverse=True)) + r")\b",
-        re.I,
-    )
-    _NON_IT_TRADE_RE = re.compile(
-        r"\b(?:" + "|".join(re.escape(p.lower()) for p in sorted(Config.NON_IT_TRADE_TERMS, key=len, reverse=True)) + r")\b",
-        re.I,
-    )
-    _SKIP_NOTICE_RE = re.compile(
-        r"\b(?:" + "|".join(re.escape(k) for k in sorted(Config.SKIP_NOTICE_TYPES, key=len, reverse=True)) + r")\b",
-        re.I,
-    )
-    _SKIP_NOTICE_TYPE_ONLY_RE = re.compile(
-        r"\b(?:" + "|".join(re.escape(k) for k in sorted(Config.SKIP_NOTICE_TYPE_ONLY, key=len, reverse=True)) + r")\b",
-        re.I,
-    )
+    _FEDERAL_AGENCY_RE = _phrase_re(Config.FEDERAL_AGENCY_PATTERNS)
+    _SKIP_NOTICE_TYPE_ONLY_RE = _phrase_re(Config.SKIP_NOTICE_TYPE_ONLY)
     _OVERRIDE_CITY_RE = re.compile(
         r"\b(?:" + "|".join(re.escape(k) for k in sorted(Config.CITY_OVERRIDES.keys(), key=len, reverse=True)) + r")\b",
         re.I,
@@ -2146,53 +2258,167 @@ class RelevanceScorer:
             parts.append(cat)
         return " ".join(parts).lower()
 
-    @staticmethod
-    def notice_skip(item: Dict[str, Any]) -> bool:
-        if str(item.get("source_type") or "").strip().lower() == "grant":
+    @classmethod
+    def _blob(cls, item: Dict[str, Any]) -> str:
+        extras = DataCleaner.get_enrichment_data(item)
+        parts = [
+            DataCleaner.display_text(item.get("title")),
+            cls._text(item),
+            DataCleaner.notice_type_text(item),
+            DataCleaner.clean_solicitation_id(item) or "",
+            str(item.get("path") or item.get("ui_url") or item.get("url") or ""),
+            extras.get("Set-Aside") or "",
+            extras.get("Category") or "",
+        ]
+        return " ".join(p for p in parts if p)
+
+    @classmethod
+    def _match_lanes(cls, haystack: str) -> List[Tuple[str, str]]:
+        hits: List[Tuple[str, str]] = []
+        seen: Set[Tuple[str, str]] = set()
+        for lane, pattern in cls._POSITIVE_LANE_RES.items():
+            for match in pattern.finditer(haystack or ""):
+                phrase = match.group(0).lower()
+                key = (lane, phrase)
+                if key in seen:
+                    continue
+                seen.add(key)
+                hits.append((lane, phrase))
+        return hits
+
+    @classmethod
+    def is_federal_item(cls, item: Dict[str, Any], item_source: str = "") -> bool:
+        if item_source == "Federal":
             return True
-        nt = DataCleaner.notice_type_text(item)
-        title = DataCleaner.display_text(item.get("title"))
-        if RelevanceScorer._SKIP_NOTICE_RE.search(nt) or RelevanceScorer._SKIP_NOTICE_RE.search(title):
+        source_type = str(item.get("source_type") or "").strip().lower()
+        if source_type in HigherGovClient._FED_SOURCE_TOKENS:
             return True
-        if RelevanceScorer._SKIP_NOTICE_TYPE_ONLY_RE.search(nt):
+        url = " ".join(
+            str(item.get(k) or "") for k in ("path", "ui_url", "url", "source_url", "opportunity_url")
+        ).lower()
+        if "sam.gov" in url:
+            return True
+        agency = (DataCleaner.clean_agency(item) or "").lower()
+        title = DataCleaner.display_text(item.get("title")).lower()
+        if cls._FEDERAL_AGENCY_RE.search(agency) or cls._FEDERAL_AGENCY_RE.search(title):
             return True
         return False
 
-    @staticmethod
-    def wosb_reject(item: Dict[str, Any]) -> bool:
-        sa = DataCleaner.set_aside_text(item).lower()
-        title = DataCleaner.display_text(item.get("title")).lower()
-        return any(w in sa or w in title for w in Config.HARD_EXCLUDE_WOSB)
+    @classmethod
+    def _lms_rescue_ok(cls, item: Dict[str, Any], blob: str, title: str) -> bool:
+        if not cls._LMS_RESCUE_TITLE_RE.search(title):
+            return False
+        if not cls._LMS_RESCUE_TRIGGER_RE.search(blob) and "brand name" not in blob.lower():
+            return False
+        if cls._YCODE_RE.search(blob):
+            return False
+        blocked = (
+            "award notice", "contract closeout", "closeout", "rfi",
+            "request for information", "grant", "nofo", "authorized reseller",
+            "civicplus", "clearview", "altera",
+        )
+        low = blob.lower()
+        return not any(term in low for term in blocked)
+
+    @classmethod
+    def notice_skip(cls, item: Dict[str, Any]) -> bool:
+        blob = cls._blob(item)
+        title = DataCleaner.display_text(item.get("title"))
+        nt = DataCleaner.notice_type_text(item)
+        if cls._YCODE_RE.search(blob):
+            return True
+        if str(item.get("source_type") or "").strip().lower() == "grant":
+            return True
+        if cls._SKIP_NOTICE_TYPE_ONLY_RE.search(nt):
+            return True
+        if cls._lms_rescue_ok(item, blob, title):
+            cls.last_enrichment["lms_challenge"] = True
+            return False
+        if cls._SKIP_NOTICE_RE.search(blob):
+            return True
+        return False
+
+    @classmethod
+    def wosb_reject(cls, item: Dict[str, Any]) -> bool:
+        sa = DataCleaner.set_aside_text(item)
+        extras = DataCleaner.get_enrichment_data(item)
+        title = DataCleaner.display_text(item.get("title"))
+        blob = " ".join(p for p in (sa, extras.get("Set-Aside") or "", title) if p)
+        if cls._HARD_SET_ASIDE_RE.search(blob):
+            return True
+        portal = cls._PORTAL_SET_ASIDE_RE.search(blob)
+        if portal and not cls._HARD_SET_ASIDE_RE.search(blob):
+            cls.last_enrichment["portal_verify_set_aside"] = portal.group(0)
+        return False
+
+    @classmethod
+    def set_aside_reject(cls, item: Dict[str, Any]) -> bool:
+        return cls.wosb_reject(item)
 
     @classmethod
     def scope_gate(cls, item: Dict[str, Any], effective_naics: Optional[str] = None) -> Tuple[bool, int, str]:
         title = DataCleaner.display_text(item.get("title"))
         text = cls._text(item)
+        blob = f"{title} {text}"
         item_naics = set(DataCleaner.get_item_naics(item))
-        if effective_naics and not item_naics:
+        if effective_naics:
             item_naics.add(effective_naics)
 
-        has_title_sw = bool(cls._TITLE_DELIVERY_RE.search(title) or cls._SOFTWARE_DELIVERY_RE.search(title))
-        has_text_sw = has_title_sw or bool(cls._SOFTWARE_DELIVERY_RE.search(text))
-        has_title_trade = bool(cls._NON_IT_TRADE_RE.search(title))
-        has_explicit_sw_title = bool(cls._EXPLICIT_SW_RESCUE_RE.search(title))
+        if cls._SECURITY_OPS_RE.search(blob):
+            return False, 0, "security_or_ops_rejected"
+        if cls._COTS_RE.search(blob):
+            return False, 0, "cots_rejected"
+        if cls._OEM_ERATE_RE.search(blob):
+            return False, 0, "cots_rejected"
+        if cls._CATEGORY_PAIR_RE.search(blob) and cls._ERATE_CONTEXT_RE.search(blob):
+            return False, 0, "cots_rejected"
+        if cls._HARDWARE_RE.search(title) or cls._HARDWARE_PROCURE_RE.search(blob):
+            return False, 0, "cots_rejected"
+        if cls._CLINICAL_K12_RE.search(blob):
+            return False, 0, "scope_rejected"
+        if cls._NOISE_RE.search(blob):
+            return False, 0, "scope_rejected"
 
-        # Block physical trade/hardware/construction bids unless explicitly buying software for that domain
-        if has_title_trade and not has_explicit_sw_title:
-            return False, 0, "Hardware/physical trade procurement"
-        if (item_naics & Config.TIER3_GOODS_NAICS) and not has_explicit_sw_title:
-            return False, 0, "Tier-3 hardware NAICS without software"
+        title_hits = cls._match_lanes(title)
+        text_hits = cls._match_lanes(blob)
+        if cls._NON_IT_TRADE_RE.search(title) and not title_hits:
+            return False, 0, "scope_rejected"
+        if (item_naics & Config.TIER3_GOODS_NAICS) and not title_hits:
+            return False, 0, "scope_rejected"
+        if not text_hits:
+            return False, 0, "scope_rejected"
 
-        matched_whitelist = item_naics & Config.ALLOWED_NAICS
-        if matched_whitelist:
-            is_tier1 = bool(matched_whitelist & Config.TIER1_NAICS)
-            pts = 48 if (is_tier1 and has_text_sw) else (44 if is_tier1 else 40)
-            return True, pts, "Whitelisted NAICS"
+        distinct = {phrase for _lane, phrase in text_hits}
+        has_core = bool(item_naics & Config.CORE_IT_NAICS)
+        only_training = bool(item_naics) and item_naics <= Config.CONDITIONAL_TRAINING_NAICS
+        if only_training and not cls._TRAINING_RE.search(blob):
+            return False, 0, "scope_rejected"
+        if (item_naics & Config.CONDITIONAL_INFRA_NAICS) and not has_core:
+            if cls._OEM_ERATE_RE.search(blob) or cls._HARDWARE_RE.search(blob):
+                return False, 0, "cots_rejected"
 
-        if has_text_sw:
-            return True, (45 if has_title_sw else 38), "Software/IT scope"
+        if title_hits and has_core:
+            pts = 50
+        elif title_hits:
+            pts = 46
+        elif len(distinct) >= 2 and has_core:
+            pts = 45
+        elif len(distinct) >= 2:
+            pts = 42
+        elif has_core:
+            pts = 40
+        else:
+            pts = 34
 
-        return False, 0, "Outside NAICS & software scope"
+        lane_rank = list(Config.POSITIVE_LANES.keys())
+        ranked_hits = text_hits if only_training else (title_hits or text_hits)
+        if only_training:
+            training_hits = [hit for hit in ranked_hits if hit[0] == "Cloud/QA/IT Training"]
+            ranked_hits = training_hits or ranked_hits
+        primary = sorted(ranked_hits, key=lambda hit: lane_rank.index(hit[0]))[0][0]
+        cls.last_enrichment["lane"] = primary
+        cls.last_enrichment["matched_keywords"] = sorted(distinct)
+        return True, pts, f"{primary} scope"
 
     @classmethod
     def location_state(cls, loc: str) -> Optional[str]:
@@ -2370,13 +2596,45 @@ class RelevanceScorer:
         return True, (14 if is_remote else 10), ("Remote" if is_remote else None)
 
     @classmethod
+    def _money_to_float(cls, number: str, suffix: str) -> Optional[float]:
+        try:
+            amount = float(number.replace(",", ""))
+        except (TypeError, ValueError):
+            return None
+        token = (suffix or "").lower()
+        if token in {"k"}:
+            amount *= 1_000
+        elif token in {"m", "million"}:
+            amount *= 1_000_000
+        elif token in {"b", "billion"}:
+            amount *= 1_000_000_000
+        return amount
+
+    @classmethod
+    def text_budget_exceeds_cap(cls, item: Dict[str, Any]) -> bool:
+        haystack = f"{DataCleaner.display_text(item.get('title'))} {cls._text(item)}"
+        for match in cls._MONEY_RE.finditer(haystack):
+            amount = cls._money_to_float(match.group(1), match.group(2) or "")
+            if amount is None or amount <= Config.HARD_MAX_CEILING:
+                continue
+            start = max(0, match.start() - 70)
+            end = min(len(haystack), match.end() + 70)
+            window = haystack[start:end].lower()
+            if any(term in window for term in Config.BUDGET_INSURANCE_TERMS):
+                continue
+            return True
+        return False
+
+    @classmethod
     def budget_match(
         cls,
         item: Dict[str, Any],
         source: str = "Federal",
         jur: Optional[Dict[str, Any]] = None,
     ) -> Tuple[bool, int, Optional[str]]:
-        ceiling_cap = Config.MAX_BUDGET * Config.CEILING_FACTOR
+        if cls.text_budget_exceeds_cap(item):
+            return False, 0, "Text budget exceeds $500K cap"
+        ceiling_cap = min(Config.MAX_BUDGET * Config.CEILING_FACTOR, Config.HARD_MAX_CEILING)
         mn = DataCleaner._parse_num(
             item.get("estimated_value_min")
             or item.get("estimated_value_low")
@@ -2402,38 +2660,50 @@ class RelevanceScorer:
                 or item.get("budget")
             )
 
+        def _over_cap(value: Optional[float]) -> bool:
+            return value is not None and value > Config.HARD_MAX_CEILING
+
+        if _over_cap(single) or _over_cap(mn) or _over_cap(mx):
+            return False, 0, "Budget above $500K cap"
+
         if single is None and mn is None and mx is None:
             if cls.vault:
                 pts, reason = cls.vault.score_undisclosed_budget(source, jur)
                 return True, pts, reason
             return True, 8, None
         if single is not None:
-            if single < Config.MIN_BUDGET or single > ceiling_cap or single > Config.HARD_MAX_CEILING:
+            if single < Config.MIN_BUDGET or single > ceiling_cap:
                 return False, 0, "Budget out of band"
-            return True, (15 if single <= Config.MAX_BUDGET else 10), "Budget fit"
+            return True, 15, "Budget fit"
         if mx is not None and mx < Config.MIN_BUDGET:
             return False, 0, "Budget below minimum"
-        if mx is not None and mx > Config.HARD_MAX_CEILING:
-            return False, 0, "Mega-contract above hard ceiling"
         if mn is not None and mn > ceiling_cap:
-            return False, 0, "Budget floor above ceiling band"
-        if mx is not None and mx > ceiling_cap and (mn is None or mn > Config.MAX_BUDGET):
-            return False, 0, "Ceiling above task-order factor"
+            return False, 0, "Budget above $500K cap"
+        if mx is not None and mx > ceiling_cap:
+            return False, 0, "Budget above $500K cap"
+        return True, 15, "Budget band fit"
 
-        low = mn if mn is not None else Config.MIN_BUDGET
-        if low <= Config.MAX_BUDGET:
-            return True, 15, "Budget band fit"
-        return True, 10, "Stretch ceiling fit"
+    @staticmethod
+    def deadline_days(item: Dict[str, Any]) -> Optional[int]:
+        raw = DataCleaner.deadline_raw(item)
+        if not raw:
+            return None
+        dt = DataCleaner.parse_date(raw)
+        if not dt:
+            return None
+        return (dt - datetime.now(timezone.utc)).days
+
+    @staticmethod
+    def is_deadline_too_soon(item: Dict[str, Any]) -> bool:
+        days = RelevanceScorer.deadline_days(item)
+        return days is not None and days < Config.MIN_DAYS_UNTIL_DEADLINE
 
     @staticmethod
     def is_within_deadline_window(item: Dict[str, Any]) -> bool:
-        raw = DataCleaner.deadline_raw(item)
-        if not raw:
+        days = RelevanceScorer.deadline_days(item)
+        if days is None:
             return True
-        dt = DataCleaner.parse_date(raw)
-        if not dt:
-            return True
-        return (dt - datetime.now(timezone.utc)).days <= Config.MAX_DAYS_UNTIL_DEADLINE
+        return days <= Config.MAX_DAYS_UNTIL_DEADLINE
 
     @classmethod
     def evaluate(
@@ -2442,10 +2712,24 @@ class RelevanceScorer:
         source: str,
         effective_naics: Optional[str] = None,
     ) -> Tuple[bool, int, List[str], str]:
-        cls.last_enrichment = {}
+        preserved = {
+            key: cls.last_enrichment[key]
+            for key in ("lms_challenge", "portal_verify_set_aside")
+            if key in cls.last_enrichment
+        }
+        cls.last_enrichment = dict(preserved)
+        if cls.is_federal_item(item, source):
+            return False, 0, ["federal_rejected"], "federal_rejected"
+        if cls.notice_skip(item):
+            return False, 0, ["notice_skipped"], "notice_skipped"
+        if cls.set_aside_reject(item):
+            return False, 0, ["set_aside_rejected"], "set_aside_rejected"
         scope_ok, scope_pts, scope_reason = cls.scope_gate(item, effective_naics=effective_naics)
         if not scope_ok:
-            return False, 0, [scope_reason], "scope_rejected"
+            cat = scope_reason if scope_reason in {
+                "security_or_ops_rejected", "cots_rejected", "scope_rejected"
+            } else "scope_rejected"
+            return False, 0, [scope_reason], cat
         geo_ok, geo_pts, geo_reason = cls.geo_gate(item, source=source)
         if not geo_ok:
             return False, 0, [geo_reason or "Out-of-target geography"], "geo_rejected"
@@ -2473,7 +2757,7 @@ class RelevanceScorer:
 
 def _build_stream_plan(config: Config) -> List[Dict[str, Any]]:
     streams: List[Dict[str, Any]] = []
-    if config.HIGHERGOV_SEARCH_ID and not (config.HIGHERGOV_SL_SEARCH_ID or config.HIGHERGOV_FED_SEARCH_ID):
+    if config.HIGHERGOV_SEARCH_ID and not config.HIGHERGOV_SL_SEARCH_ID:
         streams.append({
             "stream_key": f"{config.EVAL_POLICY}:UNIFIED_SEARCH:{config.HIGHERGOV_SEARCH_ID}",
             "bucket": "search_unified",
@@ -2485,21 +2769,18 @@ def _build_stream_plan(config: Config) -> List[Dict[str, Any]]:
             "search_id": config.HIGHERGOV_SEARCH_ID,
             "captured_date": None,
             "permanent_eof": False,
-            "fallback_only": False,
+            "fallback_only": True,
             "max_pages": config.MAX_PAGES_TO_FETCH,
         })
         return streams
 
-    tier1 = [c for c in config.NAICS_CODES if c in config.TIER1_NAICS]
-    tier2 = [c for c in config.NAICS_CODES if c not in config.TIER1_NAICS]
-    ordered_naics = tier1 + tier2
+    ordered_naics = [c for c in config.NAICS_CODES if c in config.TIER1_NAICS] + [
+        c for c in config.NAICS_CODES if c not in config.TIER1_NAICS
+    ]
     today_et = datetime.now(EASTERN_TZ).date()
 
-    sl_streams: List[Dict[str, Any]] = []
-    fed_streams: List[Dict[str, Any]] = []
-
     if config.HIGHERGOV_SL_SEARCH_ID:
-        sl_streams.append({
+        streams.append({
             "stream_key": f"{config.EVAL_POLICY}:SL_SEARCH:{config.HIGHERGOV_SL_SEARCH_ID}",
             "bucket": "sled_search",
             "default_source": "State/Local",
@@ -2516,7 +2797,7 @@ def _build_stream_plan(config: Config) -> List[Dict[str, Any]]:
     else:
         for d_off in range(max(0, config.DATE_LOOKBACK_DAYS)):
             day_s = (today_et - timedelta(days=d_off)).strftime("%Y-%m-%d")
-            sl_streams.append({
+            streams.append({
                 "stream_key": f"{config.EVAL_POLICY}:SL_DATE:{day_s}",
                 "bucket": "sled_date",
                 "default_source": "State/Local",
@@ -2531,7 +2812,7 @@ def _build_stream_plan(config: Config) -> List[Dict[str, Any]]:
                 "max_pages": 10,
             })
         for naics in ordered_naics:
-            sl_streams.append({
+            streams.append({
                 "stream_key": f"{config.EVAL_POLICY}:SL_NAICS:{naics}",
                 "bucket": "sled_naics",
                 "default_source": "State/Local",
@@ -2546,71 +2827,12 @@ def _build_stream_plan(config: Config) -> List[Dict[str, Any]]:
                 "max_pages": config.MAX_PAGES_TO_FETCH,
             })
 
-    if config.HIGHERGOV_FED_SEARCH_ID:
-        fed_streams.append({
-            "stream_key": f"{config.EVAL_POLICY}:FED_SEARCH:{config.HIGHERGOV_FED_SEARCH_ID}",
-            "bucket": "fed_search",
-            "default_source": "Federal",
-            "dynamic_source": False,
-            "naics": None,
-            "naics_trusted": False,
-            "source_type": "sam",
-            "search_id": config.HIGHERGOV_FED_SEARCH_ID,
-            "captured_date": None,
-            "permanent_eof": False,
-            "fallback_only": False,
-            "max_pages": config.MAX_PAGES_TO_FETCH,
-        })
-    else:
-        for d_off in range(max(0, config.DATE_LOOKBACK_DAYS)):
-            day_s = (today_et - timedelta(days=d_off)).strftime("%Y-%m-%d")
-            fed_streams.append({
-                "stream_key": f"{config.EVAL_POLICY}:FED_DATE:{day_s}",
-                "bucket": "fed_date",
-                "default_source": "Federal",
-                "dynamic_source": False,
-                "naics": None,
-                "naics_trusted": False,
-                "source_type": "sam",
-                "search_id": None,
-                "captured_date": day_s,
-                "permanent_eof": d_off >= 2,
-                "fallback_only": False,
-                "max_pages": 8,
-            })
-        for naics in ordered_naics:
-            fed_streams.append({
-                "stream_key": f"{config.EVAL_POLICY}:FED_NAICS:{naics}",
-                "bucket": "fed_naics",
-                "default_source": "Federal",
-                "dynamic_source": False,
-                "naics": naics,
-                "naics_trusted": True,
-                "source_type": "sam",
-                "search_id": None,
-                "captured_date": None,
-                "permanent_eof": False,
-                "fallback_only": False,
-                "max_pages": config.MAX_PAGES_TO_FETCH,
-            })
-
-    si = fi = 0
-    while si < len(sl_streams) or fi < len(fed_streams):
-        for _ in range(3):
-            if si < len(sl_streams):
-                streams.append(sl_streams[si])
-                si += 1
-        if fi < len(fed_streams):
-            streams.append(fed_streams[fi])
-            fi += 1
-
-    # Unified fallbacks (activated ONLY if all primary SLED/SAM buckets are plan-restricted)
     for d_off in range(max(0, config.DATE_LOOKBACK_DAYS)):
         day_s = (today_et - timedelta(days=d_off)).strftime("%Y-%m-%d")
         streams.append({
             "stream_key": f"{config.EVAL_POLICY}:UNIFIED_DATE:{day_s}",
             "bucket": "unified_date",
-            "default_source": "Federal",
+            "default_source": "State/Local",
             "dynamic_source": True,
             "naics": None,
             "naics_trusted": False,
@@ -2625,7 +2847,7 @@ def _build_stream_plan(config: Config) -> List[Dict[str, Any]]:
         streams.append({
             "stream_key": f"{config.EVAL_POLICY}:UNIFIED_FALLBACK:{naics}",
             "bucket": "unified_naics",
-            "default_source": "Federal",
+            "default_source": "State/Local",
             "dynamic_source": True,
             "naics": naics,
             "naics_trusted": True,
@@ -2652,13 +2874,14 @@ def main() -> None:
         return
 
     n = config.MAX_TENDERS_PER_RUN
-    sl_cap = max(1, round(n * config.STATE_LOCAL_RATIO))
-    fed_cap = max(0, n - sl_cap)
+    sl_cap = n
+    fed_cap = 0
     logger.info(
         "Target: %s tenders (State/Local=%s, Federal=%s) | budget $%s-$%s (ceiling x%s) | "
-        "window <=%sd | record cap %s/run | policy %s",
+        "window %s-%sd | record cap %s/run | policy %s",
         n, sl_cap, fed_cap, config.MIN_BUDGET, config.MAX_BUDGET, config.CEILING_FACTOR,
-        config.MAX_DAYS_UNTIL_DEADLINE, config.MAX_RECORDS_PER_RUN, config.EVAL_POLICY,
+        config.MIN_DAYS_UNTIL_DEADLINE, config.MAX_DAYS_UNTIL_DEADLINE,
+        config.MAX_RECORDS_PER_RUN, config.EVAL_POLICY,
     )
 
     http_client: Optional[ResilientHttpClient] = None
@@ -2677,8 +2900,13 @@ def main() -> None:
         "slack_duplicate_skipped": 0,
         "expired_skipped": 0,
         "deadline_too_far": 0,
+        "deadline_too_soon": 0,
+        "federal_rejected": 0,
         "notice_skipped": 0,
         "wosb_rejected": 0,
+        "set_aside_rejected": 0,
+        "cots_rejected": 0,
+        "security_or_ops_rejected": 0,
         "scope_rejected": 0,
         "geo_rejected": 0,
         "budget_rejected": 0,
@@ -3023,6 +3251,11 @@ def main() -> None:
                                     if st["dynamic_source"]
                                     else st["default_source"]
                                 )
+                                if RelevanceScorer.is_federal_item(item, item_source):
+                                    stats["federal_rejected"] += 1
+                                    seen_in_run.update(cands)
+                                    state_store.mark_seen(cands, commit=False)
+                                    continue
                                 eval_id = DataCleaner.get_eval_id(item_source, item, cands)
                                 window_id = DataCleaner.get_window_id(cands)
 
@@ -3058,8 +3291,15 @@ def main() -> None:
 
                                 if RelevanceScorer.wosb_reject(item):
                                     stats["wosb_rejected"] += 1
+                                    stats["set_aside_rejected"] += 1
                                     seen_in_run.update(cands)
                                     state_store.mark_seen(cands, commit=False)
+                                    continue
+
+                                if RelevanceScorer.is_deadline_too_soon(item):
+                                    stats["deadline_too_soon"] += 1
+                                    seen_in_run.add(window_id)
+                                    state_store.mark_seen([window_id], commit=False)
                                     continue
 
                                 if not RelevanceScorer.is_within_deadline_window(item):
@@ -3139,12 +3379,12 @@ def main() -> None:
                             else:
                                 stream_empty_streaks[skey] = 0
 
-        # Pass 1: Primary 80% State/Local (16) + 20% Federal (4)
+        # Pass 1: 100% State/Local. Federal cap stays 0.
         _run_wave_pass({"State/Local": sl_cap, "Federal": fed_cap}, is_backfill=False)
 
-        # Pass 2: Cross-fill backfill up to 20 from buffered overflow + deeper waves
+        # Pass 2: SLED-only backfill. Federal remains 0.
         if collected < n and not http_client.auth_failed and not http_client.quota_exceeded:
-            full_caps = {"State/Local": n, "Federal": n}
+            full_caps = {"State/Local": n, "Federal": 0}
             _drain_overflow(full_caps, is_backfill=True)
             if collected < n and not abort:
                 logger.info("Cross-fill backfill scanning for %s remaining slot(s)...", n - collected)

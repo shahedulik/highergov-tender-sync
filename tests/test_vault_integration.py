@@ -4,6 +4,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -298,8 +299,15 @@ class VaultIntegrationTests(unittest.TestCase):
         try:
             RelevanceScorer.vault = self.vault
             fetch_tenders.Config.PRIORITY_STATES = []
+            due = (datetime.now(timezone.utc) + timedelta(days=21)).strftime("%Y-%m-%d")
             result = RelevanceScorer.evaluate(
-                {"title": "Custom software development", "naics_code": "541511", "location": "Town of Brookhaven, NY"},
+                {
+                    "title": "Custom software development",
+                    "naics_code": "541511",
+                    "location": "Town of Brookhaven, NY",
+                    "due_date": due,
+                    "estimated_value": 450000,
+                },
                 source="State/Local",
                 effective_naics="541511",
             )

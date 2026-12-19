@@ -38,7 +38,7 @@ _TOKEN_SWAPS = {
 }
 _OUTER_DESIGNATORS = (
     "metropolitan government", "consolidated government", "unified government",
-    "city and county", "planning region", "census area", "municipality",
+    "city and borough", "city and county", "planning region", "census area", "municipality",
     "borough", "county", "parish",
 )
 _INNER_DESIGNATORS = ("township", "village", "city", "town", "cdp")

@@ -242,7 +242,9 @@ def _collapse_and_dedupe(rows: List[Jurisdiction]) -> List[Jurisdiction]:
         filtered.append(row)
     best: Dict[Tuple[str, str, int], Jurisdiction] = {}
     for row in filtered:
-        key = (row.state_abbr, row.norm_name, row.pop_2025)
+        # Counties stay even when a consolidated city has the same name and population.
+        group = "county" if row.entity_type == "county" else "muni"
+        key = (row.state_abbr, group, row.norm_name, row.pop_2025)
         prev = best.get(key)
         if prev is None or _sumlev_priority(row.sumlev) > _sumlev_priority(prev.sumlev):
             best[key] = row
@@ -275,7 +277,7 @@ def _match_county(name: str, counties: Sequence[Jurisdiction]) -> Optional[Juris
     surf = surface_name(name)
     norm = normalize_place_name(name)
     for county in counties:
-        if surf == county.surface or norm == county.norm_name:
+        if surf in {county.surface, county.norm_name} or norm == county.norm_name:
             return county
     hits = [county for county in counties if county.norm_name == norm or county.surface == surf]
     return hits[0] if len(hits) == 1 else None
@@ -301,7 +303,7 @@ def _apply_county_list(rows: List[Jurisdiction], path: Optional[str]) -> List[Tu
             for key, value in row.items():
                 if not value or key in {"stname", "statename", "state", "stusab", "stateabbr", "statefips"}:
                     continue
-                parts = [surface_name(part) for part in re.split(r"[;|/]", value) if part.strip()]
+                parts = [surface_name(part) for part in re.split(r"[,;|/]", value) if part.strip()]
                 if "alias" in key:
                     alias_values.extend(parts)
                 elif any(tok in key for tok in ("counties", "county", "name", "parish", "borough", "jurisdiction")):

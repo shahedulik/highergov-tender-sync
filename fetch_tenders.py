@@ -26,7 +26,7 @@ from urllib3.util.retry import Retry
 
 from vault_enricher import VaultEnricher, normalize_agency_key
 
-BUILD_TAG = "v17.0-vault"
+BUILD_TAG = "v17.1-nationwide-vault"
 
 
 def _env_int(name: str, default: int) -> int:
@@ -109,7 +109,8 @@ class Config:
 
     STATE_DB_PATH = os.getenv("STATE_DB_PATH", "seen_ids.db")
     VAULT_DB_PATH = os.getenv("VAULT_DB_PATH", "vault.db")
-    TARGET_STATES = [s.strip().upper() for s in os.getenv("TARGET_STATES", "NY,NJ,PA").split(",") if s.strip()]
+    TARGET_STATES = [s.strip().upper() for s in os.getenv("TARGET_STATES", "ALL").split(",") if s.strip()]
+    PRIORITY_STATES = [s.strip().upper() for s in os.getenv("PRIORITY_STATES", "").split(",") if s.strip()]
     REQUEST_TIMEOUT = _env_int("REQUEST_TIMEOUT", 25)
     SLACK_TIMEOUT = _env_int("SLACK_TIMEOUT", 120)
     FILE_TIMEOUT = _env_int("FILE_TIMEOUT", 120)
@@ -130,6 +131,7 @@ class Config:
     MAX_SUMMARY_SENTENCES = _env_int("MAX_SUMMARY_SENTENCES", 2)
     INCLUDE_EXTRA_FIELDS = _env_bool("INCLUDE_EXTRA_FIELDS", True)
     INCLUDE_MATCH_REASON = _env_bool("INCLUDE_MATCH_REASON", True)
+    INCLUDE_JURISDICTION_METRIC = _env_bool("INCLUDE_JURISDICTION_METRIC", True)
 
     MIN_BUDGET = _env_int("MIN_BUDGET", 10000)
     MAX_BUDGET = _env_int("MAX_BUDGET", 800000)
@@ -139,9 +141,10 @@ class Config:
     ALLOW_REMOTE_FEDERAL = _env_bool("ALLOW_REMOTE_FEDERAL", True)
 
     EVAL_POLICY = os.getenv("EVAL_POLICY", "").strip() or (
-        f"v17.0-{MIN_BUDGET}-{MAX_BUDGET}-c{CEILING_FACTOR}-d{MAX_DAYS_UNTIL_DEADLINE}"
+        f"v17.1-{MIN_BUDGET}-{MAX_BUDGET}-c{CEILING_FACTOR}-d{MAX_DAYS_UNTIL_DEADLINE}"
     )
     DIRECTORY_MATCH_BONUS = _env_int("DIRECTORY_MATCH_BONUS", 5)
+    PRIORITY_STATE_BONUS = _env_int("PRIORITY_STATE_BONUS", 3)
 
     HARD_EXCLUDE_WOSB = [
         "wosb", "edwosb", "women-owned", "women owned", "women's small business",
@@ -322,11 +325,15 @@ class StateStore:
             "agency_raw TEXT NOT NULL DEFAULT '', "
             "agency_norm TEXT NOT NULL DEFAULT '', "
             "contact_key TEXT NOT NULL, "
+            "state_abbr TEXT NOT NULL DEFAULT '', "
             "is_generic_inbox INTEGER NOT NULL DEFAULT 0, "
             "source_url TEXT NOT NULL DEFAULT '', "
             "created_at TEXT NOT NULL, "
             "UNIQUE(contact_key, agency_norm))"
         )
+        columns = {row[1] for row in self.conn.execute("PRAGMA table_info(discovered_contacts)")}
+        if "state_abbr" not in columns:
+            self.conn.execute("ALTER TABLE discovered_contacts ADD COLUMN state_abbr TEXT NOT NULL DEFAULT ''")
         self.conn.commit()
 
     def prune_stale_daily_ids(self) -> None:
@@ -407,6 +414,7 @@ class StateStore:
         phone: str,
         agency_raw: str,
         source_url: str,
+        state_abbr: str = "",
     ) -> None:
         agency_norm = normalize_agency_key(agency_raw or "")
         if not agency_norm:
@@ -444,8 +452,8 @@ class StateStore:
             """
             INSERT OR IGNORE INTO discovered_contacts (
                 name, email, email_norm, email_valid, email_domain, phone,
-                agency_raw, agency_norm, contact_key, is_generic_inbox, source_url, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                agency_raw, agency_norm, contact_key, state_abbr, is_generic_inbox, source_url, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 (name or "").strip(),
@@ -457,6 +465,7 @@ class StateStore:
                 (agency_raw or "").strip(),
                 agency_norm,
                 contact_key,
+                (state_abbr or "").strip().upper(),
                 1 if is_generic else 0,
                 (source_url or "").strip(),
                 now_s,
@@ -469,7 +478,7 @@ class StateStore:
             """
             SELECT
                 name, email, email_norm, email_valid, email_domain, phone,
-                agency_raw, agency_norm, is_generic_inbox
+                agency_raw, agency_norm, is_generic_inbox, state_abbr
             FROM discovered_contacts
             ORDER BY id ASC
             """
@@ -487,6 +496,7 @@ class StateStore:
                     "agency_raw": row[6] or "",
                     "agency_norm": row[7] or "",
                     "is_generic_inbox": int(row[8] or 0),
+                    "state_abbr": row[9] or "",
                 }
             )
         return out
@@ -1936,7 +1946,7 @@ class SlackService:
             parts.append("Summary : " + esc(summary))
         if location:
             parts.append("Location : " + esc(location))
-        if jur:
+        if jur and Config.INCLUDE_JURISDICTION_METRIC and str(jur.get("entity_type") or "") != "state":
             jur_name = DataCleaner.display_text(jur.get("display_name")) or "Unknown"
             jur_state = DataCleaner.display_text(jur.get("state_abbr")) or "NA"
             try:
@@ -2244,12 +2254,64 @@ class RelevanceScorer:
         return False
 
     @classmethod
+    def _jurisdiction_points(cls, jur: Dict[str, Any]) -> int:
+        base = 22 if jur.get("entity_type") == "state" else 25
+        if (jur.get("state_abbr") or "").upper() in set(Config.PRIORITY_STATES):
+            base = min(25, base + Config.PRIORITY_STATE_BONUS)
+        return base
+
+    @classmethod
     def geo_gate(cls, item: Dict[str, Any], source: str = "Federal") -> Tuple[bool, int, Optional[str]]:
         loc = DataCleaner.clean_location(item) or ""
         agency = DataCleaner.clean_agency(item) or ""
         title = DataCleaner.display_text(item.get("title"))
         text = cls._text(item)
         is_remote = any(r in text for r in Config.REMOTE_TERMS) or any(r in loc.lower() for r in Config.REMOTE_TERMS)
+
+        if cls.vault and cls.vault.loaded:
+            if loc and cls.vault.is_foreign_location(loc):
+                if source == "Federal" and Config.ALLOW_REMOTE_FEDERAL and is_remote:
+                    return True, 12, "Remote Federal"
+                return False, 0, "Out-of-target geography"
+            loc_st = cls.vault.detect_state_from_location(loc)
+            if loc_st and not cls.vault.is_state_in_target(loc_st):
+                if source == "Federal" and Config.ALLOW_REMOTE_FEDERAL and is_remote:
+                    return True, 12, "Remote Federal"
+                return False, 0, "Out-of-target geography"
+            contact = DataCleaner.clean_contact(item) or ""
+            jur = cls.vault.resolve_jurisdiction(
+                loc, agency, title, contact_str=contact, detected_state=loc_st
+            )
+            pinpoint = jur if jur and jur.get("entity_type") != "state" else None
+            state_jur = jur if jur and jur.get("entity_type") == "state" else None
+            if pinpoint:
+                cls.last_enrichment["jurisdiction"] = pinpoint
+                return True, cls._jurisdiction_points(pinpoint), (
+                    f"Priority jurisdiction: {pinpoint['display_name']} ({pinpoint['state_abbr']})"
+                )
+            cls._init_city_regex()
+            norm_loc = re.sub(r"\bmt\.\s*", "mount ", loc.lower())
+            agency_title = re.sub(r"\bmt\.\s*", "mount ", f"{agency} {title}")
+            m_ov = cls._OVERRIDE_CITY_RE.search(loc) or cls._OVERRIDE_CITY_RE.search(agency_title)
+            if m_ov and (not loc_st or loc_st == Config.CITY_OVERRIDES.get(m_ov.group(0).lower())):
+                ov_city = m_ov.group(0).title()
+                ov_st = Config.CITY_OVERRIDES[m_ov.group(0).lower()]
+                return True, 25, f"Priority city: {ov_city} ({ov_st})"
+            scan_states = [loc_st] if loc_st in ("NY", "NJ", "PA") else ([] if loc_st else ["NY", "NJ", "PA"])
+            for check_st in scan_states:
+                cre = cls._CITY_RE.get(check_st)
+                if not cre:
+                    continue
+                mm = cre.search(norm_loc) or cre.search(agency_title.lower())
+                if mm:
+                    city = cls._CANONICAL_CITY.get(mm.group(0).lower(), mm.group(0).title())
+                    return True, 25, f"Priority city: {city}"
+            if state_jur:
+                cls.last_enrichment["jurisdiction"] = state_jur
+                return True, cls._jurisdiction_points(state_jur), (
+                    f"Priority jurisdiction: {state_jur['display_name']} ({state_jur['state_abbr']})"
+                )
+            return True, (14 if is_remote else 10), ("Remote" if is_remote else None)
 
         cls._init_city_regex()
         norm_loc = re.sub(r"\bmt\.\s*", "mount ", loc.lower())
@@ -2634,7 +2696,11 @@ def main() -> None:
             min_interval_sec=config.MIN_API_INTERVAL_SEC,
         )
         state_store = StateStore(config.STATE_DB_PATH)
-        vault = VaultEnricher(config.VAULT_DB_PATH, config.TARGET_STATES)
+        vault = VaultEnricher(
+            config.VAULT_DB_PATH,
+            config.TARGET_STATES,
+            priority_states=config.PRIORITY_STATES,
+        )
         vault.merge_discovered_contacts(state_store.load_discovered_contacts())
         RelevanceScorer.vault = vault
         hg = HigherGovClient(http_client, config.HIGHERGOV_API_KEY, page_size=config.PAGE_SIZE)
@@ -2738,6 +2804,9 @@ def main() -> None:
                         contact_phone,
                         agency_raw,
                         link,
+                        state_abbr=str((enrichment or {}).get("jurisdiction", {}).get("state_abbr") or "")
+                        if isinstance((enrichment or {}).get("jurisdiction"), dict)
+                        else "",
                     )
                     vault.merge_discovered_contacts(
                         [
@@ -2774,7 +2843,9 @@ def main() -> None:
                 return
             overflow_pool.sort(
                 key=lambda e: (
-                    1 if any("Priority city" in r or "Target state" in r for r in e[3]) else 0,
+                    1 if any(
+                        "Priority city" in r or "Priority jurisdiction" in r or "Target state" in r for r in e[3]
+                    ) else 0,
                     1 if e[1] == "State/Local" else 0,
                     e[0],
                 ),
@@ -3012,7 +3083,15 @@ def main() -> None:
                                 logger.error("Item processing error (skipping): %s", _redact_secrets(e))
                                 continue
 
-                        page_passes.sort(key=lambda entry: entry[0], reverse=True)
+                        page_passes.sort(
+                            key=lambda entry: (
+                                1 if (entry[6].get("jurisdiction") or {}).get("entity_type") not in (None, "", "state") else 0,
+                                1 if entry[6].get("directory_contact") else 0,
+                                1 if entry[1] == "State/Local" else 0,
+                                entry[0],
+                            ),
+                            reverse=True,
+                        )
                         for score, item_source, item, reasons, cands, variants, enrichment in page_passes:
                             if collected >= n or abort:
                                 broke_mid_page = True

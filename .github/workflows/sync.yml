@@ -42,7 +42,7 @@ jobs:
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
           SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
         run: |
-          if [ ! -f vault.db ] && [ -f build_vault_db.py ] && [ -d data ]; then
+          if [ ! -f vault.db ] && [ -f build_vault_db.py ]; then
             python build_vault_db.py
           fi
           python fetch_tenders.py

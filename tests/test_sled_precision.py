@@ -238,6 +238,96 @@ class SledPrecisionTests(unittest.TestCase):
         self.assertIn("Set-Aside Check : Tagged SDVOSBC", captured[0])
         self.assertIn("Notice Check : LMS Sole-Brand Challenge", captured[0])
 
+    def test_money_re_ignores_plain_numbers(self):
+        prose = (
+            "NAICS 541511 solicitation #78548604 serving 974,000 residents "
+            "with 1,200,000 records in Room 2B and Exhibit 1M."
+        )
+        self.assertFalse(
+            RelevanceScorer.text_budget_exceeds_cap(_item(title="Website redesign", description=prose))
+        )
+        self.assertTrue(
+            RelevanceScorer.text_budget_exceeds_cap(
+                _item(
+                    title="Custom web portal",
+                    description="Agency estimated project budget is $8M to $25M",
+                )
+            )
+        )
+        insured = _item(
+            title="Website redesign",
+            description="Vendor must carry $2,000,000 liability insurance.",
+        )
+        self.assertFalse(RelevanceScorer.text_budget_exceeds_cap(insured))
+        operating = _item(
+            title="Website redesign",
+            description="County $50M annual operating budget funds this IT RFP.",
+        )
+        self.assertFalse(RelevanceScorer.text_budget_exceeds_cap(operating))
+        op = _item(
+            estimated_value=None,
+            title="Website redesign",
+            description="Website redesign. County $50M annual operating budget. Vendor must carry $2,000,000 liability insurance.",
+        )
+        op.pop("estimated_value", None)
+        ok, _, reasons, cat = _eval(op)
+        self.assertTrue(ok, reasons)
+        self.assertEqual(cat, "")
+
+    def test_grant_management_rfp_is_not_notice_skipped(self):
+        item = _item(
+            title="Grant Management Portal Modernization RFP",
+            opportunity_type="RFP",
+            description="Following an earlier RFI, this RFP seeks a grant management portal.",
+        )
+        self.assertFalse(RelevanceScorer.notice_skip(item))
+        ok, _, reasons, cat = _eval(item)
+        self.assertTrue(ok, reasons)
+        self.assertEqual(cat, "")
+
+    def test_phrase_re_matches_8a_and_cyber_dollar_floors(self):
+        self.assertTrue(RelevanceScorer._HARD_SET_ASIDE_RE.search("Eligible 8(a) only"))
+        self.assertTrue(RelevanceScorer._SECURITY_OPS_RE.search("Requires $25m cyber coverage"))
+        self.assertTrue(RelevanceScorer._SECURITY_OPS_RE.search("Requires $25,000,000 cyber program"))
+        ok, _, _, cat = _eval(_item(title="Website redesign", set_aside="8(a)"))
+        self.assertFalse(ok)
+        self.assertEqual(cat, "set_aside_rejected")
+        sec_ok, _, _, sec_cat = _eval(_item(title="Website redesign", description="TX-RAMP skipped; $25m cyber mandate."))
+        self.assertFalse(sec_ok)
+        self.assertEqual(sec_cat, "security_or_ops_rejected")
+
+    def test_stale_portal_flag_does_not_leak(self):
+        soon = _item(due_date=_due(5), title="Website redesign", set_aside="SDVOSBC")
+        RelevanceScorer.last_enrichment = {}
+        self.assertFalse(RelevanceScorer.wosb_reject(soon))
+        self.assertTrue(RelevanceScorer.last_enrichment.get("portal_verify_set_aside"))
+        self.assertTrue(RelevanceScorer.is_deadline_too_soon(soon))
+        RelevanceScorer.last_enrichment = {"portal_verify_set_aside": "SDVOSBC", "lms_challenge": True}
+        nxt = _item(title="Website redesign RFQ 27-158")
+        ok, _, _, cat = RelevanceScorer.evaluate(nxt, source="State/Local", effective_naics="541511")
+        self.assertTrue(ok)
+        self.assertEqual(cat, "")
+        self.assertFalse(RelevanceScorer.last_enrichment.get("portal_verify_set_aside"))
+        self.assertFalse(RelevanceScorer.last_enrichment.get("lms_challenge"))
+
+    def test_naics_streams_precede_date_streams(self):
+        cfg = SimpleNamespace(
+            EVAL_POLICY="v18.1-test",
+            HIGHERGOV_SEARCH_ID="",
+            HIGHERGOV_SL_SEARCH_ID="",
+            HIGHERGOV_FED_SEARCH_ID="",
+            NAICS_CODES=list(Config.NAICS_CODES),
+            TIER1_NAICS=set(Config.TIER1_NAICS),
+            DATE_LOOKBACK_DAYS=3,
+            MAX_PAGES_TO_FETCH=5,
+        )
+        streams = _build_stream_plan(cfg)
+        naics_idx = next(i for i, st in enumerate(streams) if st["bucket"] == "sled_naics")
+        date_idx = next(i for i, st in enumerate(streams) if st["bucket"] == "sled_date")
+        self.assertLess(naics_idx, date_idx)
+        naics_order = [st["naics"] for st in streams if st["bucket"] == "sled_naics"]
+        self.assertEqual(naics_order, ["541511", "541512", "611420", "611430", "541519", "518210"])
+
 
 if __name__ == "__main__":
     unittest.main()

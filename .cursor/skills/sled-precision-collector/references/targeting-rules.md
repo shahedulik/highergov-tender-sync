@@ -1,4 +1,4 @@
-# Targeting rules (`v18.0-sled-precision`)
+# Targeting rules (`v18.1-sled-precision`)
 
 NAICS default: `541511,541512,611420,611430,541519,518210`.
 - Core: `541511`, `541512`, `611420`
@@ -8,20 +8,24 @@ NAICS default: `541511,541512,611420,611430,541519,518210`.
 ## Positive lanes
 **OmniSmartLMS:** learning management system, lms, elearning, e-learning, online tutoring, etutoring, scorm, xapi, elearning course development
 
-**Custom Apps:** custom software development, custom application development, custom database, web portal, legacy system modernization, application modernization, database modernization, compliance database, workflow automation, track and trace, intake portal, licensing portal, certification portal, grant management portal, constituent portal, public records portal
+**Custom Apps:** custom software development, custom application development, custom database, web portal, legacy system modernization, application modernization, database modernization, compliance database, workflow automation, track and trace, intake portal, licensing portal, certification portal, grant management portal, constituent portal, public records portal, software development, application development, web application, mobile app, portal development, citizen portal, online portal, it modernization, document management, records management, case management, permitting system, licensing system, grant management
 
-**Web & WCAG:** website redesign, content migration, website hosting and maintenance, wcag, wcag 2.1, wcag 2.2, ada website compliance, ada compliance website, section 508 remediation, digital accessibility, drupal, wordpress, mobile application development, ui and ux redesign, ui/ux redesign
+**Web & WCAG:** website redesign, content migration, website hosting and maintenance, wcag, wcag 2.1, wcag 2.2, ada website compliance, ada compliance website, section 508 remediation, digital accessibility, drupal, wordpress, mobile application development, ui and ux redesign, ui/ux redesign, website development, web development, web design, website hosting, cms, content management, accessibility remediation, section 508
 
-**Data & API:** electronic data transfer, api integration, api development, systems integration, middleware development, data migration, data pipeline, etl, analytics dashboard, outcomes monitoring dashboard, open data portal, reporting portal, data analytics
+**Data & API:** electronic data transfer, api integration, api development, systems integration, middleware development, data migration, data pipeline, etl, analytics dashboard, outcomes monitoring dashboard, open data portal, reporting portal, data analytics, system integration, data platform, data warehouse, business intelligence, analytics platform, reporting system, dashboard development
 
-**Applied AI:** ai chatbot, self-service chatbot, generative ai, virtual assistant, decision support, decision support system, document intelligence, intelligent document processing, retrieval-augmented generation, ai pilot, ai prototype, predictive analytics, ai workflow
+**Applied AI:** ai chatbot, self-service chatbot, generative ai, virtual assistant, decision support, decision support system, document intelligence, intelligent document processing, retrieval-augmented generation, ai pilot, ai prototype, predictive analytics, ai workflow, artificial intelligence, machine learning, chatbot, ai solution
 
-**Cloud/QA/IT Training:** full-stack development, agile software development, cloud-native, qa automation, automated software testing, software maintenance and support, power bi training, applied ai workshop, computer science educator training, computer science training, cybersecurity awareness training, data analytics training
+**Cloud/QA/IT Training:** full-stack development, agile software development, cloud-native, qa automation, automated software testing, software maintenance and support, power bi training, applied ai workshop, computer science educator training, computer science training, cybersecurity awareness training, data analytics training, cloud migration, cloud hosting, software testing, software support, cybersecurity training, it training, python training, ai training
 
-## Notice skip (full-text)
-rfi, request for information, sources sought, sources-sought, presolicitation, pre-solicitation, market research, draft rfp, draft solicitation, notice of intent, intent to sole source, sole source, single source, single feasible source, brand name only, authorized reseller, award notice, contract closeout, closeout, nofo, grant, forecast, board agenda, school board minutes, budget signal, special notice, justification, auction, surplus sale, sale of
+## Notice skip
+`notice_type` metadata only: forecast, special notice, award notice, award, justification, grant
 
-NYC PASSPort Y-code: `\b\d{4,6}Y\d{3,5}\b`
+Title + `notice_type` only (not body): rfi, request for information, sources sought, sources-sought, presolicitation, pre-solicitation, market research, draft rfp, draft solicitation, award notice, contract closeout, closeout, board agenda, school board minutes, budget signal, auction, surplus sale, sale of
+
+Title + `notice_type` + summary/description: sole source, single source, single feasible source, brand name only, authorized reseller, nofo, notice of intent, intent to sole source
+
+NYC PASSPort Y-code: `\b\d{4,6}Y\d{3,5}\b` on title + notice_type + summary/description
 
 OmniSmartLMS sole-brand rescue: drop is only `sole source` / `single source` / `brand name only` AND title matches OmniSmartLMS (`learning management system`, `lms`, `elearning`, `e-learning`, `online tutoring`, `etutoring`). Set `lms_challenge`. Do not rescue award, closeout, RFI, grant, Y-code, or OEM reseller.
 
@@ -55,5 +59,7 @@ construction, roof, roofing, roof replacement, surveying, pharmacy, dental, lega
 ## Full-text noise
 staking, brownfields, snow removal, road salt, dining, food service, cafeteria, meals, snacks, concession, surplus, auction, nitrogen, trailer, tree corridor, mural, advertising agency, insurance broker, rate study, ammunition
 
-## Budget sanity insurance exclusion (±70 chars)
-insurance, liability, bond, bonding, coverage, umbrella, workers comp, errors and omissions, indemnif, policy limit, surety
+## Budget sanity
+Dollar figures need an explicit `$` or `USD`. Reject only with budget/contract context within ±80 chars (`budget`, `estimated`, `estimate`, `value`, `not to exceed`, `nte`, `ceiling`, `funding`, `allocation`, `award`, `contract`, `cost`, `price`, `total`, `spend`).
+
+Insurance / operating-budget exclusion (±80 chars): insurance, liability, bond, bonding, coverage, umbrella, workers comp, errors and omissions, indemnif, policy limit, surety, annual operating budget, general fund

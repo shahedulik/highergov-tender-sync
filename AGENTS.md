@@ -1,4 +1,4 @@
-# highergov-tender-sync (`v18.0-sled-precision`)
+# highergov-tender-sync (`v18.1-sled-precision`)
 
 SLED-only (50 states + DC) collector for UpSkill Consultancy Inc. It scores custom software, web/WCAG, data/API, applied AI, IT training, and OmniSmartLMS tenders, then posts Slack cards.
 

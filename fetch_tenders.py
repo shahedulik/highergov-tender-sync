@@ -26,7 +26,7 @@ from urllib3.util.retry import Retry
 
 from vault_enricher import VaultEnricher, normalize_agency_key
 
-BUILD_TAG = "v18.0-sled-precision"
+BUILD_TAG = "v18.1-sled-precision"
 
 
 def _env_int(name: str, default: int) -> int:
@@ -117,7 +117,7 @@ class Config:
     MAX_DOCS_PER_TENDER = _env_int("MAX_DOCS_PER_TENDER", 10)
 
     PAGE_SIZE = max(10, min(100, _env_int("PAGE_SIZE", 50)))
-    MAX_RECORDS_PER_RUN = _env_int("MAX_RECORDS_PER_RUN", 1200)
+    MAX_RECORDS_PER_RUN = _env_int("MAX_RECORDS_PER_RUN", 2000)
     MAX_API_CALLS = _env_int("MAX_API_CALLS", 200)
     MIN_API_INTERVAL_SEC = _env_float("MIN_API_INTERVAL_SEC", 0.5)
     MAX_PAGES_TO_FETCH = _env_int("MAX_PAGES_TO_FETCH", 25)
@@ -141,7 +141,7 @@ class Config:
     ALLOW_REMOTE_FEDERAL = _env_bool("ALLOW_REMOTE_FEDERAL", False)
 
     EVAL_POLICY = os.getenv("EVAL_POLICY", "").strip() or (
-        f"v18.0-{MIN_BUDGET}-{MAX_BUDGET}-c{CEILING_FACTOR}-d{MIN_DAYS_UNTIL_DEADLINE}-{MAX_DAYS_UNTIL_DEADLINE}"
+        f"v18.1-{MIN_BUDGET}-{MAX_BUDGET}-c{CEILING_FACTOR}-d{MIN_DAYS_UNTIL_DEADLINE}-{MAX_DAYS_UNTIL_DEADLINE}"
     )
     DIRECTORY_MATCH_BONUS = _env_int("DIRECTORY_MATCH_BONUS", 5)
     PRIORITY_STATE_BONUS = _env_int("PRIORITY_STATE_BONUS", 3)
@@ -157,12 +157,13 @@ class Config:
     SKIP_NOTICE_TYPES = [
         "rfi", "request for information", "sources sought", "sources-sought",
         "presolicitation", "pre-solicitation", "market research", "draft rfp",
-        "draft solicitation", "notice of intent", "intent to sole source",
-        "sole source", "single source", "single feasible source", "brand name only",
-        "authorized reseller", "award notice", "contract closeout", "closeout",
-        "nofo", "grant", "forecast", "board agenda", "school board minutes",
-        "budget signal", "special notice", "justification", "auction",
-        "surplus sale", "sale of",
+        "draft solicitation", "award notice", "contract closeout", "closeout",
+        "board agenda", "school board minutes", "budget signal",
+        "auction", "surplus sale", "sale of",
+    ]
+    SKIP_NOTICE_FULLTEXT = [
+        "notice of intent", "intent to sole source", "sole source", "single source",
+        "single feasible source", "brand name only", "authorized reseller", "nofo",
     ]
     SKIP_NOTICE_TYPE_ONLY = [
         "forecast", "special notice", "award notice", "award", "justification", "grant",
@@ -185,6 +186,11 @@ class Config:
             "compliance database", "workflow automation", "track and trace",
             "intake portal", "licensing portal", "certification portal",
             "grant management portal", "constituent portal", "public records portal",
+            "software development", "application development", "web application",
+            "mobile app", "portal development", "citizen portal", "online portal",
+            "it modernization", "document management", "records management",
+            "case management", "permitting system", "licensing system",
+            "grant management",
         ],
         "Web & WCAG": [
             "website redesign", "content migration",
@@ -192,20 +198,25 @@ class Config:
             "ada website compliance", "ada compliance website",
             "section 508 remediation", "digital accessibility", "drupal",
             "wordpress", "mobile application development", "ui and ux redesign",
-            "ui/ux redesign",
+            "ui/ux redesign", "website development", "web development", "web design",
+            "website hosting", "cms", "content management", "accessibility remediation",
+            "section 508",
         ],
         "Data & API": [
             "electronic data transfer", "api integration", "api development",
             "systems integration", "middleware development", "data migration",
             "data pipeline", "etl", "analytics dashboard",
             "outcomes monitoring dashboard", "open data portal", "reporting portal",
-            "data analytics",
+            "data analytics", "system integration", "data platform", "data warehouse",
+            "business intelligence", "analytics platform", "reporting system",
+            "dashboard development",
         ],
         "Applied AI": [
             "ai chatbot", "self-service chatbot", "generative ai", "virtual assistant",
             "decision support", "decision support system", "document intelligence",
             "intelligent document processing", "retrieval-augmented generation",
             "ai pilot", "ai prototype", "predictive analytics", "ai workflow",
+            "artificial intelligence", "machine learning", "chatbot", "ai solution",
         ],
         "Cloud/QA/IT Training": [
             "full-stack development", "agile software development", "cloud-native",
@@ -213,7 +224,9 @@ class Config:
             "software maintenance and support", "power bi training",
             "applied ai workshop", "computer science educator training",
             "computer science training", "cybersecurity awareness training",
-            "data analytics training",
+            "data analytics training", "cloud migration", "cloud hosting",
+            "software testing", "software support", "cybersecurity training",
+            "it training", "python training", "ai training",
         ],
     }
     TRAINING_KEYWORDS = [
@@ -221,7 +234,8 @@ class Config:
         "computer science training", "cybersecurity awareness training",
         "data analytics training", "learning management system", "lms", "elearning",
         "e-learning", "online tutoring", "etutoring", "scorm", "xapi",
-        "elearning course development",
+        "elearning course development", "cybersecurity training", "it training",
+        "python training", "ai training",
     ]
     SECURITY_OPS_TERMS = [
         "tx-ramp level ii", "tx-ramp level 2", "fedramp", "govramp", "top secret",
@@ -281,6 +295,12 @@ class Config:
     BUDGET_INSURANCE_TERMS = [
         "insurance", "liability", "bond", "bonding", "coverage", "umbrella",
         "workers comp", "errors and omissions", "indemnif", "policy limit", "surety",
+        "annual operating budget", "general fund",
+    ]
+    BUDGET_CONTEXT_TERMS = [
+        "budget", "estimated", "estimate", "value", "not to exceed", "nte",
+        "ceiling", "funding", "allocation", "award", "contract", "cost",
+        "price", "total", "spend",
     ]
     FEDERAL_AGENCY_PATTERNS = [
         "u.s. department of", "united states department of", "department of defense",
@@ -2152,7 +2172,10 @@ class SlackService:
 
 def _phrase_re(phrases: List[str], flags: int = re.I) -> re.Pattern:
     ordered = sorted({p.lower() for p in phrases if p}, key=len, reverse=True)
-    return re.compile(r"\b(?:" + "|".join(re.escape(p) for p in ordered) + r")\b", flags)
+    if not ordered:
+        return re.compile(r"(?!x)x")
+    parts = [rf"(?<!\w){re.escape(p)}(?!\w)" for p in ordered]
+    return re.compile("|".join(parts), flags)
 
 
 class RelevanceScorer:
@@ -2161,6 +2184,7 @@ class RelevanceScorer:
     _EXPLICIT_SW_RESCUE_RE = _phrase_re(Config.EXPLICIT_SW_RESCUE)
     _NON_IT_TRADE_RE = _phrase_re(Config.TITLE_TRADE_TERMS)
     _SKIP_NOTICE_RE = _phrase_re(Config.SKIP_NOTICE_TYPES)
+    _SKIP_NOTICE_FULL_RE = _phrase_re(Config.SKIP_NOTICE_FULLTEXT)
     _LMS_RESCUE_TRIGGER_RE = _phrase_re(Config.LMS_RESCUE_TRIGGERS)
     _LMS_RESCUE_TITLE_RE = _phrase_re(Config.LMS_RESCUE_TITLE)
     _YCODE_RE = re.compile(r"\b\d{4,6}Y\d{3,5}\b", re.I)
@@ -2184,7 +2208,7 @@ class RelevanceScorer:
         re.I,
     )
     _MONEY_RE = re.compile(
-        r"\$?\s*(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s*(million|billion|m|b|k)?\b",
+        r"(?:\$|USD)\s*(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s*(million|billion|m|b|k)?\b",
         re.I,
     )
     _FEDERAL_AGENCY_RE = _phrase_re(Config.FEDERAL_AGENCY_PATTERNS)
@@ -2322,19 +2346,21 @@ class RelevanceScorer:
 
     @classmethod
     def notice_skip(cls, item: Dict[str, Any]) -> bool:
-        blob = cls._blob(item)
         title = DataCleaner.display_text(item.get("title"))
         nt = DataCleaner.notice_type_text(item)
-        if cls._YCODE_RE.search(blob):
-            return True
-        if str(item.get("source_type") or "").strip().lower() == "grant":
+        summary = cls._text(item)
+        head = f"{nt} {title}"
+        body = f"{head} {summary}"
+        if cls._YCODE_RE.search(body):
             return True
         if cls._SKIP_NOTICE_TYPE_ONLY_RE.search(nt):
             return True
-        if cls._lms_rescue_ok(item, blob, title):
+        if cls._lms_rescue_ok(item, body, title):
             cls.last_enrichment["lms_challenge"] = True
             return False
-        if cls._SKIP_NOTICE_RE.search(blob):
+        if cls._SKIP_NOTICE_RE.search(head):
+            return True
+        if cls._SKIP_NOTICE_FULL_RE.search(body):
             return True
         return False
 
@@ -2617,10 +2643,12 @@ class RelevanceScorer:
             amount = cls._money_to_float(match.group(1), match.group(2) or "")
             if amount is None or amount <= Config.HARD_MAX_CEILING:
                 continue
-            start = max(0, match.start() - 70)
-            end = min(len(haystack), match.end() + 70)
+            start = max(0, match.start() - 80)
+            end = min(len(haystack), match.end() + 80)
             window = haystack[start:end].lower()
             if any(term in window for term in Config.BUDGET_INSURANCE_TERMS):
+                continue
+            if not any(term in window for term in Config.BUDGET_CONTEXT_TERMS):
                 continue
             return True
         return False
@@ -2712,12 +2740,7 @@ class RelevanceScorer:
         source: str,
         effective_naics: Optional[str] = None,
     ) -> Tuple[bool, int, List[str], str]:
-        preserved = {
-            key: cls.last_enrichment[key]
-            for key in ("lms_challenge", "portal_verify_set_aside")
-            if key in cls.last_enrichment
-        }
-        cls.last_enrichment = dict(preserved)
+        cls.last_enrichment = {}
         if cls.is_federal_item(item, source):
             return False, 0, ["federal_rejected"], "federal_rejected"
         if cls.notice_skip(item):
@@ -2774,8 +2797,9 @@ def _build_stream_plan(config: Config) -> List[Dict[str, Any]]:
         })
         return streams
 
-    ordered_naics = [c for c in config.NAICS_CODES if c in config.TIER1_NAICS] + [
-        c for c in config.NAICS_CODES if c not in config.TIER1_NAICS
+    preferred_naics = ["541511", "541512", "611420", "611430", "541519", "518210"]
+    ordered_naics = [c for c in preferred_naics if c in config.NAICS_CODES] + [
+        c for c in config.NAICS_CODES if c not in preferred_naics
     ]
     today_et = datetime.now(EASTERN_TZ).date()
 
@@ -2795,6 +2819,21 @@ def _build_stream_plan(config: Config) -> List[Dict[str, Any]]:
             "max_pages": config.MAX_PAGES_TO_FETCH,
         })
     else:
+        for naics in ordered_naics:
+            streams.append({
+                "stream_key": f"{config.EVAL_POLICY}:SL_NAICS:{naics}",
+                "bucket": "sled_naics",
+                "default_source": "State/Local",
+                "dynamic_source": False,
+                "naics": naics,
+                "naics_trusted": True,
+                "source_type": "sled",
+                "search_id": None,
+                "captured_date": None,
+                "permanent_eof": False,
+                "fallback_only": False,
+                "max_pages": config.MAX_PAGES_TO_FETCH,
+            })
         for d_off in range(max(0, config.DATE_LOOKBACK_DAYS)):
             day_s = (today_et - timedelta(days=d_off)).strftime("%Y-%m-%d")
             streams.append({
@@ -2810,21 +2849,7 @@ def _build_stream_plan(config: Config) -> List[Dict[str, Any]]:
                 "permanent_eof": d_off >= 2,
                 "fallback_only": False,
                 "max_pages": 10,
-            })
-        for naics in ordered_naics:
-            streams.append({
-                "stream_key": f"{config.EVAL_POLICY}:SL_NAICS:{naics}",
-                "bucket": "sled_naics",
-                "default_source": "State/Local",
-                "dynamic_source": False,
-                "naics": naics,
-                "naics_trusted": True,
-                "source_type": "sled",
-                "search_id": None,
-                "captured_date": None,
-                "permanent_eof": False,
-                "fallback_only": False,
-                "max_pages": config.MAX_PAGES_TO_FETCH,
+                "date_offset": d_off,
             })
 
     for d_off in range(max(0, config.DATE_LOOKBACK_DAYS)):
@@ -2979,7 +3004,13 @@ def main() -> None:
                 stream_queues[skey] = [1]
             else:
                 cur = state_store.get_cursor(skey)
-                stream_queues[skey] = [1] + list(range(max(2, cur), st["max_pages"] + 1))
+                historical_date = st.get("bucket") == "sled_date" and int(st.get("date_offset") or 0) >= 2
+                if historical_date and cur > 2:
+                    stream_queues[skey] = list(range(cur, st["max_pages"] + 1))
+                elif historical_date:
+                    stream_queues[skey] = list(range(2, st["max_pages"] + 1))
+                else:
+                    stream_queues[skey] = [1] + list(range(max(2, cur), st["max_pages"] + 1))
 
         overflow_pool: List[Tuple[int, str, Dict[str, Any], List[str], List[str], List[str], Dict[str, Any]]] = []
 
@@ -3229,6 +3260,7 @@ def main() -> None:
                                 broke_mid_page = True
                                 break
                             try:
+                                RelevanceScorer.last_enrichment = {}
                                 cands = DataCleaner.get_candidate_ids(item)
                                 if not cands:
                                     stats["unidentifiable"] += 1
